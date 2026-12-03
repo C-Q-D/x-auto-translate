@@ -1,0 +1,25 @@
+<div id="x-non-target-shells">
+  <!-- Left navigation (must skip) -->
+  <nav role="navigation" aria-label="主导航">
+    <a href="/home"><span>Home</span></a>
+    <a href="/i/chat" data-testid="AppTabBar_DirectMessage_Link"><span>Messages</span></a>
+  </nav>
+
+  <!-- Composer input (must skip) -->
+  <div data-testid="tweetTextarea_0" contenteditable="true" role="textbox">Drafting an English post...</div>
+
+  <!-- X Article container markers (Wave 1 must exclude from auto-translate) -->
+  <article role="article" data-testid="tweet" tabindex="-1">
+    <div data-testid="twitterArticleReadView">
+      <div data-testid="article-cover-image"></div>
+      <div data-testid="longformRichTextComponent">
+        <div data-block="true">Long-form X Article paragraph that Wave 1 must NOT auto-translate.</div>
+      </div>
+    </div>
+  </article>
+
+  <!-- DM / XChat outer container shell at /i/chat (no tweet articles, no private message text) -->
+  <div data-testid="xchatEmbedRoute">
+    <div data-testid="xchatEmbedOverlays"></div>
+  </div>
+</div>

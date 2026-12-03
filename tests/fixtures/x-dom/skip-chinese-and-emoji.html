@@ -1,0 +1,26 @@
+<section>
+  <!-- Case 1: Simplified Chinese with native Unicode emoji and newlines -->
+  <article role="article" data-testid="tweet" tabindex="-1">
+    <div dir="auto" lang="zh" data-testid="tweetText">
+      <span>这次应该是来真的了。🤣🤣
+
+大的来了。</span>
+    </div>
+  </article>
+
+  <!-- Case 2: Mixed EN/CN Chinese-dominant with Twemoji img -->
+  <article role="article" data-testid="tweet" tabindex="-1">
+    <div dir="auto" lang="zh" data-testid="tweetText">
+      <span>ChatGPT 云电脑运行环境这么绿！
+
+有人已经在里面跑 Claude Code 了</span><img alt="🤤" draggable="false" src="https://abs.twimg.com/emoji/v2/svg/1f924.svg" />
+    </div>
+  </article>
+
+  <!-- Case 3: Chinese text mis-tagged as lang="en" (observed on live x.com promoted post) -->
+  <article role="article" data-testid="tweet" tabindex="-1">
+    <div dir="auto" lang="en" data-testid="tweetText">
+      <span>市场不等人。Gemini 助你紧跟趋势，及时掌握繁杂的合规更新。让工作更轻松。</span>
+    </div>
+  </article>
+</section>
