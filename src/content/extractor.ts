@@ -1,0 +1,142 @@
+export interface FeedCandidate {
+  tweetId: string;
+  textEl: HTMLElement;
+  rawText: string;
+}
+
+const URL_REGEX = /https?:\/\/\S+|(?:www\.)\S+/gi;
+const MENTION_OR_HASHTAG_REGEX = /[@#][\p{L}\p{N}_]+/gu;
+const EMOJI_OR_NON_LETTER_REGEX = /[^\p{Script=Han}\p{Letter}]+/gu;
+const HAN_REGEX = /\p{Script=Han}/gu;
+const KANA_REGEX = /[\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+const HANGUL_REGEX = /\p{Script=Hangul}/gu;
+const STATUS_ID_REGEX = /\/status\/(\d+)/;
+
+const X_ARTICLE_SELECTOR =
+  '[data-testid="twitterArticleReadView"], [data-testid="longformRichTextComponent"], [data-testid="article-cover-image"]';
+
+export function isChineseDominant(text: string, lang?: string | null): boolean {
+  const cleaned = text
+    .replace(URL_REGEX, ' ')
+    .replace(MENTION_OR_HASHTAG_REGEX, ' ')
+    .replace(EMOJI_OR_NON_LETTER_REGEX, '');
+
+  const totalChars = Array.from(cleaned).length;
+  if (totalChars === 0) {
+    return false;
+  }
+
+  const normalizedLang = (lang ?? '').trim().toLowerCase();
+  const isExplicitZh = normalizedLang === 'zh' || normalizedLang.startsWith('zh-');
+  const hanCount = cleaned.match(HAN_REGEX)?.length ?? 0;
+
+  const kanaCount = cleaned.match(KANA_REGEX)?.length ?? 0;
+  if (
+    kanaCount > 0 &&
+    (normalizedLang === 'ja' ||
+      normalizedLang.startsWith('ja-') ||
+      (!isExplicitZh && kanaCount / totalChars >= 0.25) ||
+      (isExplicitZh && kanaCount >= hanCount))
+  ) {
+    return false;
+  }
+
+  const hangulCount = cleaned.match(HANGUL_REGEX)?.length ?? 0;
+  if (
+    hangulCount > 0 &&
+    (normalizedLang === 'ko' ||
+      normalizedLang.startsWith('ko-') ||
+      (!isExplicitZh && hangulCount / totalChars >= 0.3) ||
+      (isExplicitZh && hangulCount >= hanCount))
+  ) {
+    return false;
+  }
+
+  return hanCount / totalChars >= 0.35;
+}
+
+export function isSkippableText(text: string, lang?: string | null): boolean {
+  const withoutUrlsAndTags = text
+    .replace(URL_REGEX, ' ')
+    .replace(MENTION_OR_HASHTAG_REGEX, ' ')
+    .replace(EMOJI_OR_NON_LETTER_REGEX, '');
+
+  if (withoutUrlsAndTags.length === 0) {
+    return true;
+  }
+
+  return isChineseDominant(text, lang);
+}
+
+export function isInsideQuoteOrCard(article: Element, element: Element): boolean {
+  const quoteContainer = article.querySelector('[role="link"][tabindex="0"]');
+  if (quoteContainer && quoteContainer.contains(element)) {
+    return true;
+  }
+  const cardWrapper = article.querySelector('[data-testid="card.wrapper"]');
+  if (cardWrapper && cardWrapper.contains(element)) {
+    return true;
+  }
+  return false;
+}
+
+export function extractTweetId(article: Element): string | null {
+  const times = Array.from(article.querySelectorAll('time'));
+  for (const timeEl of times) {
+    if (isInsideQuoteOrCard(article, timeEl)) {
+      continue;
+    }
+    const anchor = timeEl.closest('a[href*="/status/"]');
+    const href = anchor?.getAttribute('href') ?? '';
+    const match = STATUS_ID_REGEX.exec(href);
+    if (match && match[1]) {
+      return match[1];
+    }
+  }
+
+  const anchors = Array.from(article.querySelectorAll('a[href*="/status/"]'));
+  for (const anchor of anchors) {
+    if (isInsideQuoteOrCard(article, anchor)) {
+      continue;
+    }
+    const href = anchor.getAttribute('href') ?? '';
+    const match = STATUS_ID_REGEX.exec(href);
+    if (match && match[1]) {
+      return match[1];
+    }
+  }
+
+  return null;
+}
+
+export function extractFeedCandidate(article: Element): FeedCandidate | null {
+  if (article.querySelector(X_ARTICLE_SELECTOR)) {
+    return null;
+  }
+
+  const textElements = Array.from(article.querySelectorAll('[data-testid="tweetText"]'));
+  const outerTextEl = textElements.find((el) => !isInsideQuoteOrCard(article, el)) as
+    | HTMLElement
+    | undefined;
+
+  if (!outerTextEl) {
+    return null;
+  }
+
+  const rawText = (outerTextEl.textContent ?? '').trim();
+  const lang = outerTextEl.getAttribute('lang');
+  if (isSkippableText(rawText, lang)) {
+    return null;
+  }
+
+  const tweetId = extractTweetId(article);
+  if (!tweetId) {
+    return null;
+  }
+
+  return {
+    tweetId,
+    textEl: outerTextEl,
+    rawText,
+  };
+}

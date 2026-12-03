@@ -1,0 +1,19 @@
+{
+  "name": "x-auto-translate",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "X（Twitter）网页端无感中文阅读助手 Chrome 扩展",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.312",
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.25.0",
+    "linkedom": "^0.18.9",
+    "typescript": "^5.8.0"
+  }
+}
