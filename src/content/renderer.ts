@@ -1,209 +1,105 @@
-import type { TranslatedPost } from '../shared/errors.ts';
+import type { StructuredError, TranslatedPost } from '../shared/errors.ts';
+import { buildProtectedTranslationBody } from './format-guard.ts';
 
-interface IndexedEntity {
-  kind: 'url' | 'mention' | 'hashtag';
-  start: number;
-  end: number;
-  href: string;
-  label: string;
-  expectedToken: string;
+export { sanitizeHref } from './format-guard.ts';
+
+const ERROR_MESSAGES: Record<StructuredError['code'], string> = {
+  X_NATIVE_RATE_LIMITED: '翻译暂时受限',
+  X_NATIVE_UNAVAILABLE: '暂无法获取 X 原生翻译',
+  NETWORK_ERROR: '网络异常，翻译失败',
+  INVALID_RESPONSE: '翻译结果异常',
+  CANCELLED: '',
+};
+
+export function formatErrorMessage(error: StructuredError): string {
+  return ERROR_MESSAGES[error.code];
 }
 
-const ASCII_CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F]/;
-
-export function sanitizeHref(rawHref: string): { href: string; external: boolean } | null {
-  const trimmed = rawHref.trim();
-  if (trimmed.length === 0 || ASCII_CONTROL_CHAR_REGEX.test(trimmed)) {
-    return null;
+function createRoot(textEl: HTMLElement, tweetId: string, state: 'translated' | 'loading' | 'failed'): HTMLElement {
+  const root = textEl.ownerDocument.createElement('div');
+  root.setAttribute('data-xat-root', tweetId);
+  root.setAttribute('data-xat-state', state);
+  root.style.marginTop = '2px';
+  if (state !== 'translated') {
+    root.setAttribute('role', 'status');
+    root.setAttribute('aria-live', 'polite');
+    root.style.fontSize = '12px';
   }
-
-  if (trimmed.startsWith('/')) {
-    if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
-      return null;
-    }
-    return { href: trimmed, external: false };
-  }
-
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return { href: trimmed, external: true };
-    }
-  } catch {
-    return null;
-  }
-
-  return null;
+  return root;
 }
 
-function safeEncodeURIComponent(value: string): string | null {
-  try {
-    return encodeURIComponent(value);
-  } catch {
-    return null;
+function replaceRoot(textEl: HTMLElement, root: HTMLElement): HTMLElement {
+  const parent = textEl.parentElement;
+  if (!parent) throw new Error('Cannot mount translation on detached element');
+
+  const existing = textEl.nextElementSibling;
+  if (existing?.hasAttribute('data-xat-root')) {
+    existing.replaceWith(root);
+  } else {
+    parent.insertBefore(root, textEl.nextSibling);
   }
+  return root;
 }
 
-function collectIndexedEntities(translated: TranslatedPost): IndexedEntity[] {
-  const items: IndexedEntity[] = [];
-
-  for (const u of translated.entities.urls) {
-    items.push({
-      kind: 'url',
-      start: u.indices[0],
-      end: u.indices[1],
-      href: u.url,
-      label: u.displayUrl || u.expandedUrl || u.url,
-      expectedToken: u.url,
-    });
-  }
-
-  for (const m of translated.entities.userMentions) {
-    const encoded = safeEncodeURIComponent(m.screenName);
-    if (encoded === null) {
-      continue;
-    }
-    items.push({
-      kind: 'mention',
-      start: m.indices[0],
-      end: m.indices[1],
-      href: `/${encoded}`,
-      label: `@${m.screenName}`,
-      expectedToken: `@${m.screenName}`,
-    });
-  }
-
-  for (const h of translated.entities.hashtags) {
-    const encoded = safeEncodeURIComponent(h.text);
-    if (encoded === null) {
-      continue;
-    }
-    items.push({
-      kind: 'hashtag',
-      start: h.indices[0],
-      end: h.indices[1],
-      href: `/hashtag/${encoded}`,
-      label: `#${h.text}`,
-      expectedToken: `#${h.text}`,
-    });
-  }
-
-  return items.sort((a, b) => a.start - b.start);
+export function mountLoadingState(textEl: HTMLElement, tweetId: string): HTMLElement {
+  const root = createRoot(textEl, tweetId, 'loading');
+  root.style.color = 'rgb(113, 118, 123)';
+  const status = textEl.ownerDocument.createElement('span');
+  status.setAttribute('data-xat-status', 'loading');
+  status.textContent = '翻译中…';
+  root.appendChild(status);
+  return replaceRoot(textEl, root);
 }
 
-function doesSliceMatchEntity(sliceText: string, entity: IndexedEntity): boolean {
-  if (entity.kind === 'url') {
-    return sliceText === entity.expectedToken;
-  }
-  if (entity.kind === 'mention') {
-    return sliceText.replace(/^＠/, '@').toLowerCase() === entity.expectedToken.toLowerCase();
-  }
-  return sliceText.replace(/^＃/, '#').toLowerCase() === entity.expectedToken.toLowerCase();
-}
+export function mountErrorState(
+  textEl: HTMLElement,
+  tweetId: string,
+  error: StructuredError,
+  onRetry: () => void,
+): HTMLElement {
+  const root = createRoot(textEl, tweetId, 'failed');
+  root.style.display = 'flex';
+  root.style.alignItems = 'center';
+  root.style.gap = '8px';
 
-function createLinkElement(doc: Document, rawHref: string, label: string): HTMLAnchorElement | Text {
-  const safe = sanitizeHref(rawHref);
-  if (!safe) {
-    return doc.createTextNode(label);
-  }
-
-  const a = doc.createElement('a');
-  a.setAttribute('href', safe.href);
-  a.textContent = label;
-  a.style.color = 'rgb(29, 155, 240)';
-  a.style.textDecoration = 'none';
-  if (safe.external) {
-    a.setAttribute('target', '_blank');
-    a.setAttribute('rel', 'noopener noreferrer nofollow');
-  }
-  return a;
-}
-
-function renderTranslatedBody(doc: Document, originalTextEl: HTMLElement, translated: TranslatedPost): HTMLElement {
-  const body = doc.createElement('div');
-  body.setAttribute('data-xat-body', 'true');
-  body.style.whiteSpace = 'pre-wrap';
-  body.style.wordBreak = 'break-word';
-  body.style.lineHeight = '1.45';
-
-  const chars = Array.from(translated.text);
-  const entities = collectIndexedEntities(translated);
-  const renderedHrefs = new Set<string>();
-
-  let cursor = 0;
-  for (const entity of entities) {
-    if (entity.start < cursor || entity.end > chars.length || entity.start >= entity.end) {
-      continue;
-    }
-    const sliceText = chars.slice(entity.start, entity.end).join('');
-    if (!doesSliceMatchEntity(sliceText, entity)) {
-      continue;
-    }
-    if (entity.start > cursor) {
-      body.appendChild(doc.createTextNode(chars.slice(cursor, entity.start).join('')));
-    }
-    const safe = sanitizeHref(entity.href);
-    body.appendChild(createLinkElement(doc, entity.href, entity.label));
-    if (safe) {
-      renderedHrefs.add(safe.href);
-    }
-    cursor = entity.end;
-  }
-
-  if (cursor < chars.length) {
-    body.appendChild(doc.createTextNode(chars.slice(cursor).join('')));
-  }
-
-  // Lightweight link-preservation guard: ensure no safe original <a> link is ever lost.
-  const originalAnchors = Array.from(originalTextEl.querySelectorAll('a[href]'));
-  const missingAnchors = originalAnchors.filter((anchor) => {
-    const rawHref = anchor.getAttribute('href');
-    if (!rawHref) {
-      return false;
-    }
-    const safe = sanitizeHref(rawHref);
-    return safe !== null && !renderedHrefs.has(safe.href);
+  const status = textEl.ownerDocument.createElement('span');
+  status.setAttribute('data-xat-status', 'failed');
+  status.style.color = 'rgb(244, 33, 46)';
+  status.textContent = formatErrorMessage(error);
+  const retry = textEl.ownerDocument.createElement('button');
+  retry.type = 'button';
+  retry.setAttribute('data-xat-retry', 'true');
+  retry.textContent = '重试';
+  retry.style.background = 'transparent';
+  retry.style.border = 'none';
+  retry.style.padding = '0';
+  retry.style.cursor = 'pointer';
+  retry.style.fontSize = '12px';
+  retry.style.color = 'rgb(29, 155, 240)';
+  retry.addEventListener('click', (event) => {
+    event.stopPropagation();
+    event.preventDefault();
+    onRetry();
   });
+  root.append(status, retry);
+  return replaceRoot(textEl, root);
+}
 
-  if (missingAnchors.length > 0) {
-    const linkBar = doc.createElement('div');
-    linkBar.setAttribute('data-xat-preserved-links', 'true');
-    linkBar.style.marginTop = '4px';
-    linkBar.style.display = 'flex';
-    linkBar.style.flexWrap = 'wrap';
-    linkBar.style.gap = '8px';
+const LOADING_SELECTOR = '[data-xat-root][data-xat-state="loading"]';
 
-    for (const anchor of missingAnchors) {
-      const rawHref = anchor.getAttribute('href') ?? '';
-      const safe = sanitizeHref(rawHref);
-      if (!safe || renderedHrefs.has(safe.href)) {
-        continue;
-      }
-      const label = (anchor.textContent ?? '').trim() || safe.href;
-      linkBar.appendChild(createLinkElement(doc, safe.href, label));
-      renderedHrefs.add(safe.href);
-    }
-    if (linkBar.childNodes.length > 0) {
-      body.appendChild(linkBar);
-    }
-  }
+export function clearLoadingState(textEl: HTMLElement): void {
+  const sibling = textEl.nextElementSibling;
+  if (sibling?.matches(LOADING_SELECTOR)) sibling.remove();
+}
 
-  return body;
+export function clearAllLoadingStates(root: ParentNode = document): void {
+  for (const loading of root.querySelectorAll(LOADING_SELECTOR)) loading.remove();
 }
 
 export function mountTranslation(textEl: HTMLElement, translated: TranslatedPost): HTMLElement {
   const doc = textEl.ownerDocument;
-  const parent = textEl.parentElement;
-  if (!parent) {
-    throw new Error('Cannot mount translation on detached element');
-  }
-
-  // Build the entire translated container before mutating original visibility
-  const root = doc.createElement('div');
-  root.setAttribute('data-xat-root', translated.tweetId);
-  root.style.marginTop = '2px';
-
-  const bodyEl = renderTranslatedBody(doc, textEl, translated);
+  const root = createRoot(textEl, translated.tweetId, 'translated');
+  const bodyEl = buildProtectedTranslationBody(doc, textEl, translated);
   root.appendChild(bodyEl);
 
   const controls = doc.createElement('div');
@@ -243,19 +139,13 @@ export function mountTranslation(textEl: HTMLElement, translated: TranslatedPost
   controls.appendChild(toggleBtn);
   root.appendChild(controls);
 
-  // Idempotent: remove any existing container immediately following this textEl
-  const existing = textEl.nextElementSibling;
-  if (existing && existing.hasAttribute('data-xat-root')) {
-    existing.remove();
-  }
-
+  replaceRoot(textEl, root);
   if (!textEl.hasAttribute('data-xat-hidden')) {
     textEl.setAttribute('data-xat-prev-display', textEl.style.display || '');
     textEl.setAttribute('data-xat-hidden', 'true');
   }
   textEl.style.display = 'none';
 
-  parent.insertBefore(root, textEl.nextSibling);
   return root;
 }
 

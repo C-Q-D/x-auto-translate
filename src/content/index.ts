@@ -2,7 +2,14 @@ import type { Result, TranslatedPost } from '../shared/errors.ts';
 import { STORAGE_KEYS, readEnabled } from '../shared/storage.ts';
 import { extractFeedCandidate } from './extractor.ts';
 import { SerialTranslationQueue } from './queue.ts';
-import { mountTranslation, restoreAllTranslations } from './renderer.ts';
+import {
+  clearAllLoadingStates,
+  clearLoadingState,
+  mountErrorState,
+  mountLoadingState,
+  mountTranslation,
+  restoreAllTranslations,
+} from './renderer.ts';
 import { createRouteObserver, getDefaultRouteWindow, isSkippedPathname } from './route-observer.ts';
 import type { RouteObserver, RouteWindowLike } from './route-observer.ts';
 import { translateWithXNative } from './x-native-adapter.ts';
@@ -110,111 +117,138 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
   }
 
-  function pruneAndCheckConnected(targets: Set<HTMLElement>): boolean {
+  function pruneAndCheckConnected(tweetId: string, targets: Set<HTMLElement>): boolean {
     for (const el of targets) {
       if (!el.isConnected) {
+        clearTargetLoading(tweetId, el);
         targets.delete(el);
       }
     }
     return targets.size > 0;
   }
 
-  function handleArticleVisible(article: Element): void {
+  function isCurrentRun(generation: number): boolean {
     routeObserver?.checkNow();
-    if (!isEnabled || isSkippedPage()) {
-      return;
-    }
+    return isEnabled && !isSkippedPage() && generation === queue.currentGeneration;
+  }
 
-    const candidate = extractFeedCandidate(article);
-    if (!candidate) {
-      return;
-    }
+  function clearTargetLoading(tweetId: string, textEl: HTMLElement): void {
+    if (textEl.nextElementSibling?.getAttribute('data-xat-root') === tweetId) clearLoadingState(textEl);
+  }
 
-    const { tweetId, textEl } = candidate;
+  function mountCachedTranslation(textEl: HTMLElement, cached: TranslatedPost): void {
+    const runGeneration = queue.currentGeneration;
     const existingSibling = textEl.nextElementSibling;
-    if (existingSibling && existingSibling.getAttribute('data-xat-root') === tweetId) {
+    scheduleFrame(() => {
+      if (isCurrentRun(runGeneration) && textEl.isConnected && textEl.parentElement && textEl.nextElementSibling === existingSibling) {
+        mountTranslation(textEl, cached);
+      }
+    });
+  }
+
+  function retryTweet(tweetId: string, textEl: HTMLElement): void {
+    routeObserver?.checkNow();
+    if (!isEnabled || isSkippedPage() || !textEl.isConnected || !textEl.parentElement) return;
+
+    const sibling = textEl.nextElementSibling;
+    if (sibling?.getAttribute('data-xat-root') !== tweetId || sibling.getAttribute('data-xat-state') !== 'failed') return;
+    const cached = memoryCache.get(tweetId);
+    if (cached) {
+      mountCachedTranslation(textEl, cached);
+    } else {
+      enqueueTranslation(tweetId, textEl);
+    }
+  }
+
+  function enqueueTranslation(tweetId: string, textEl: HTMLElement): void {
+    if (!textEl.isConnected || !textEl.parentElement) return;
+    const existingTargets = pendingTargets.get(tweetId);
+    if (existingTargets) {
+      pruneAndCheckConnected(tweetId, existingTargets);
+      existingTargets.add(textEl);
+      mountLoadingState(textEl, tweetId);
       return;
     }
 
     const runGeneration = queue.currentGeneration;
-    const cached = memoryCache.get(tweetId);
-    if (cached) {
-      scheduleFrame(() => {
-        routeObserver?.checkNow();
-        if (
-          !isEnabled ||
-          isSkippedPage() ||
-          runGeneration !== queue.currentGeneration ||
-          !textEl.isConnected
-        ) {
-          return;
-        }
-        mountTranslation(textEl, cached);
-      });
-      return;
-    }
-
-    const existingTargets = pendingTargets.get(tweetId);
-    if (existingTargets) {
-      pruneAndCheckConnected(existingTargets);
-      existingTargets.add(textEl);
-      return;
-    }
-
     const targets = new Set<HTMLElement>([textEl]);
     pendingTargets.set(tweetId, targets);
+    mountLoadingState(textEl, tweetId);
     const clearTargets = (): void => {
       if (pendingTargets.get(tweetId) === targets) {
+        for (const targetEl of targets) clearTargetLoading(tweetId, targetEl);
         pendingTargets.delete(tweetId);
       }
       targets.clear();
     };
 
     void (async () => {
-      try {
-        const result = await queue.enqueue(
-          (signal) => translateFn(tweetId, signal),
-          {
-            shouldRun: () => (
-              isEnabled && getRouteKey() === currentRouteKey && pruneAndCheckConnected(targets)
-            ),
-            onCancel: clearTargets,
-          },
-        );
-        routeObserver?.checkNow();
-        if (!isEnabled || isSkippedPage() || runGeneration !== queue.currentGeneration) {
-          return;
-        }
-        if (result.ok) {
-          setMemoryCache(tweetId, result.data);
-          scheduleFrame(() => {
-            routeObserver?.checkNow();
-            if (!isEnabled || isSkippedPage() || runGeneration !== queue.currentGeneration) {
-              return;
-            }
-            for (const targetEl of targets) {
-              if (targetEl.isConnected) {
-                mountTranslation(targetEl, result.data);
-              }
-            }
-            targets.clear();
-          });
-        } else if (result.error.code !== 'CANCELLED') {
-          const context: Record<string, unknown> = {
-            tweetId,
-            code: result.error.code,
-          };
-          if (result.error.httpStatus !== undefined) {
-            context.httpStatus = result.error.httpStatus;
-          }
-          warnFn('[x-auto-translate] translation failed', context);
-        }
-      } finally {
-        if (pendingTargets.get(tweetId) === targets) {
-          pendingTargets.delete(tweetId);
-        }
+      const result = await queue.enqueue(
+        (signal) => translateFn(tweetId, signal),
+        {
+          shouldRun: () => isEnabled && getRouteKey() === currentRouteKey && pruneAndCheckConnected(tweetId, targets),
+          onCancel: clearTargets,
+        },
+      );
+      if (!isCurrentRun(runGeneration) || (!result.ok && result.error.code === 'CANCELLED')) {
+        clearTargets();
+        return;
       }
+      if (result.ok) {
+        setMemoryCache(tweetId, result.data);
+      } else {
+        const context: Record<string, unknown> = { tweetId, code: result.error.code };
+        if (result.error.httpStatus !== undefined) context.httpStatus = result.error.httpStatus;
+        warnFn('[x-auto-translate] translation failed', context);
+      }
+
+      scheduleFrame(() => {
+        try {
+          if (!isCurrentRun(runGeneration)) return;
+          for (const targetEl of targets) {
+            if (!targetEl.isConnected || !targetEl.parentElement) continue;
+            const sibling = targetEl.nextElementSibling;
+            if (sibling?.getAttribute('data-xat-root') !== tweetId || sibling.getAttribute('data-xat-state') !== 'loading') continue;
+            if (result.ok) {
+              mountTranslation(targetEl, result.data);
+            } else {
+              mountErrorState(targetEl, tweetId, result.error, () => retryTweet(tweetId, targetEl));
+            }
+          }
+        } finally {
+          clearTargets();
+        }
+      });
     })();
+  }
+
+  function handleArticleVisible(article: Element): void {
+    routeObserver?.checkNow();
+    if (!isEnabled || isSkippedPage()) return;
+
+    const candidate = extractFeedCandidate(article);
+    if (!candidate) return;
+
+    const { tweetId, textEl } = candidate;
+    const sibling = textEl.nextElementSibling;
+    if (sibling?.getAttribute('data-xat-root') === tweetId) {
+      if (sibling.getAttribute('data-xat-state') !== 'loading') return;
+      const targets = pendingTargets.get(tweetId);
+      if (targets?.has(textEl)) return;
+      // A cloned article can carry the loading marker without being a request target.
+      if (targets) {
+        enqueueTranslation(tweetId, textEl);
+        return;
+      }
+      clearLoadingState(textEl);
+    }
+
+    const cached = memoryCache.get(tweetId);
+    if (cached) {
+      mountCachedTranslation(textEl, cached);
+    } else {
+      enqueueTranslation(tweetId, textEl);
+    }
   }
 
   function scanArticles(): void {
@@ -278,11 +312,13 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
   function cancelPendingTranslations(): void {
     queue.cancelAll();
-    for (const targets of pendingTargets.values()) {
+    for (const [tweetId, targets] of pendingTargets) {
+      for (const targetEl of targets) clearTargetLoading(tweetId, targetEl);
       targets.clear();
     }
     pendingTargets.clear();
     pendingScanScheduled = false;
+    clearAllLoadingStates(doc);
   }
 
   function handleRouteChange(nextRouteKey: string, prevRouteKey: string): void {
