@@ -13,7 +13,22 @@ const HANGUL_REGEX = /\p{Script=Hangul}/gu;
 const STATUS_ID_REGEX = /\/status\/(\d+)/;
 
 const X_ARTICLE_SELECTOR =
-  '[data-testid="twitterArticleReadView"], [data-testid="longformRichTextComponent"], [data-testid="article-cover-image"]';
+  '[data-testid="twitterArticleReadView"], [data-testid="twitterArticleRichTextView"], [data-testid="longformRichTextComponent"], [data-testid="twitter-article-title"], [data-testid="article-cover-image"]';
+const EDITABLE_SELECTOR = '[contenteditable="true"]';
+
+export function isXArticleContainer(article: Element): boolean {
+  if (article.closest(X_ARTICLE_SELECTOR) !== null) {
+    return true;
+  }
+  const markers = Array.from(article.querySelectorAll(X_ARTICLE_SELECTOR));
+  return markers.some((marker) => !isInsideQuoteOrCard(article, marker));
+}
+
+export function isInsideNonTargetRegion(article: Element): boolean {
+  return article.closest(
+    `[data-testid="DMDrawer"], [data-testid="xchatEmbedRoute"], nav[role="navigation"], ${EDITABLE_SELECTOR}`,
+  ) !== null;
+}
 
 export function isChineseDominant(text: string, lang?: string | null): boolean {
   const cleaned = text
@@ -68,16 +83,42 @@ export function isSkippableText(text: string, lang?: string | null): boolean {
   return isChineseDominant(text, lang);
 }
 
+function hasAncestorWithin(article: Element, element: Element, selector: string): boolean {
+  const match = element.closest(selector);
+  return match !== null && match !== article && article.contains(match);
+}
+
 export function isInsideQuoteOrCard(article: Element, element: Element): boolean {
-  const quoteContainer = article.querySelector('[role="link"][tabindex="0"]');
-  if (quoteContainer && quoteContainer.contains(element)) {
-    return true;
+  return (
+    hasAncestorWithin(article, element, '[role="link"][tabindex="0"]') ||
+    hasAncestorWithin(article, element, '[data-testid="card.wrapper"]')
+  );
+}
+
+export function extractAnalyzableText(textEl: Element): string {
+  const parts: string[] = [];
+
+  function visit(node: Node): void {
+    if (node.nodeType === node.TEXT_NODE) {
+      parts.push(node.nodeValue ?? '');
+      return;
+    }
+    if (node.nodeType === node.ELEMENT_NODE) {
+      const element = node as Element;
+      if (
+        element.localName === 'a' &&
+        /^https?:\/\//i.test(element.getAttribute('href')?.trim() ?? '')
+      ) {
+        return;
+      }
+    }
+    for (const child of node.childNodes) {
+      visit(child);
+    }
   }
-  const cardWrapper = article.querySelector('[data-testid="card.wrapper"]');
-  if (cardWrapper && cardWrapper.contains(element)) {
-    return true;
-  }
-  return false;
+
+  visit(textEl);
+  return parts.join('');
 }
 
 export function extractTweetId(article: Element): string | null {
@@ -110,22 +151,23 @@ export function extractTweetId(article: Element): string | null {
 }
 
 export function extractFeedCandidate(article: Element): FeedCandidate | null {
-  if (article.querySelector(X_ARTICLE_SELECTOR)) {
+  if (isInsideNonTargetRegion(article) || isXArticleContainer(article)) {
     return null;
   }
 
-  const textElements = Array.from(article.querySelectorAll('[data-testid="tweetText"]'));
-  const outerTextEl = textElements.find((el) => !isInsideQuoteOrCard(article, el)) as
-    | HTMLElement
-    | undefined;
+  const textElements = Array.from(article.querySelectorAll<HTMLElement>('[data-testid="tweetText"]'));
+  const outerTextEl = textElements.find(
+    (el) => !isInsideQuoteOrCard(article, el) && !hasAncestorWithin(article, el, EDITABLE_SELECTOR),
+  );
 
   if (!outerTextEl) {
     return null;
   }
 
   const rawText = (outerTextEl.textContent ?? '').trim();
+  const analyzableText = extractAnalyzableText(outerTextEl).trim();
   const lang = outerTextEl.getAttribute('lang');
-  if (isSkippableText(rawText, lang)) {
+  if (isSkippableText(analyzableText, lang)) {
     return null;
   }
 

@@ -3,9 +3,10 @@ import { STORAGE_KEYS, readEnabled } from '../shared/storage.ts';
 import { extractFeedCandidate } from './extractor.ts';
 import { SerialTranslationQueue } from './queue.ts';
 import { mountTranslation, restoreAllTranslations } from './renderer.ts';
+import { createRouteObserver, getDefaultRouteWindow, isSkippedPathname } from './route-observer.ts';
+import type { RouteObserver, RouteWindowLike } from './route-observer.ts';
 import { translateWithXNative } from './x-native-adapter.ts';
 
-const SKIPPED_PATH_PREFIXES = ['/messages', '/i/chat'];
 export const MAX_MEMORY_CACHE_SIZE = 500;
 
 export interface StorageChangeListener {
@@ -15,6 +16,9 @@ export interface StorageChangeListener {
 export interface ContentControllerDeps {
   doc?: Document;
   getPathname?: () => string;
+  getRouteKey?: () => string;
+  win?: RouteWindowLike;
+  scheduleMicrotask?: (callback: () => void) => void;
   translate?: (tweetId: string, signal: AbortSignal) => Promise<Result<TranslatedPost>>;
   readEnabledFn?: () => Promise<boolean>;
   addStorageChangeListener?: (listener: StorageChangeListener) => void;
@@ -33,17 +37,23 @@ export interface ContentController {
   bootstrap: () => Promise<void>;
   start: () => void;
   stop: () => void;
+  checkRouteChange: () => boolean;
   handleArticleVisible: (article: Element) => void;
   getState: () => {
     isEnabled: boolean;
     cacheSize: number;
     pendingTargetCount: number;
+    currentRoute: string;
+    generation: number;
   };
 }
 
 export function createContentController(deps: ContentControllerDeps = {}): ContentController {
   const doc = deps.doc ?? document;
-  const getPathname = deps.getPathname ?? (() => window.location.pathname);
+  const getRouteKey =
+    deps.getRouteKey ??
+    deps.getPathname ??
+    (() => `${window.location.pathname}${window.location.search}`);
   const translateFn = deps.translate ?? ((tweetId, signal) => translateWithXNative(tweetId, signal));
   const readEnabledFn = deps.readEnabledFn ?? (() => readEnabled());
   const addStorageChangeListener =
@@ -78,11 +88,12 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   let isEnabled = false;
   let intersectionObserver: IntersectionObserver | null = null;
   let mutationObserver: MutationObserver | null = null;
+  let routeObserver: RouteObserver | null = null;
+  let currentRouteKey = '/';
   let pendingScanScheduled = false;
 
-  function isSkippedPage(): boolean {
-    const path = getPathname();
-    return SKIPPED_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
+  function isSkippedPage(routeKey = currentRouteKey): boolean {
+    return isSkippedPathname(routeKey);
   }
 
   function setMemoryCache(tweetId: string, post: TranslatedPost): void {
@@ -109,6 +120,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   }
 
   function handleArticleVisible(article: Element): void {
+    routeObserver?.checkNow();
     if (!isEnabled || isSkippedPage()) {
       return;
     }
@@ -124,12 +136,20 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       return;
     }
 
+    const runGeneration = queue.currentGeneration;
     const cached = memoryCache.get(tweetId);
     if (cached) {
       scheduleFrame(() => {
-        if (isEnabled && textEl.isConnected) {
-          mountTranslation(textEl, cached);
+        routeObserver?.checkNow();
+        if (
+          !isEnabled ||
+          isSkippedPage() ||
+          runGeneration !== queue.currentGeneration ||
+          !textEl.isConnected
+        ) {
+          return;
         }
+        mountTranslation(textEl, cached);
       });
       return;
     }
@@ -143,7 +163,6 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
     const targets = new Set<HTMLElement>([textEl]);
     pendingTargets.set(tweetId, targets);
-    const runGeneration = queue.currentGeneration;
     const clearTargets = (): void => {
       if (pendingTargets.get(tweetId) === targets) {
         pendingTargets.delete(tweetId);
@@ -156,17 +175,21 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         const result = await queue.enqueue(
           (signal) => translateFn(tweetId, signal),
           {
-            shouldRun: () => isEnabled && pruneAndCheckConnected(targets),
+            shouldRun: () => (
+              isEnabled && getRouteKey() === currentRouteKey && pruneAndCheckConnected(targets)
+            ),
             onCancel: clearTargets,
           },
         );
-        if (!isEnabled || runGeneration !== queue.currentGeneration) {
+        routeObserver?.checkNow();
+        if (!isEnabled || isSkippedPage() || runGeneration !== queue.currentGeneration) {
           return;
         }
         if (result.ok) {
           setMemoryCache(tweetId, result.data);
           scheduleFrame(() => {
-            if (!isEnabled || runGeneration !== queue.currentGeneration) {
+            routeObserver?.checkNow();
+            if (!isEnabled || isSkippedPage() || runGeneration !== queue.currentGeneration) {
               return;
             }
             for (const targetEl of targets) {
@@ -195,6 +218,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   }
 
   function scanArticles(): void {
+    routeObserver?.checkNow();
     if (!isEnabled || isSkippedPage() || !intersectionObserver) {
       return;
     }
@@ -212,10 +236,70 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       return;
     }
     pendingScanScheduled = true;
+    const scanGeneration = queue.currentGeneration;
     scheduleFrame(() => {
+      if (!isEnabled || scanGeneration !== queue.currentGeneration) {
+        return;
+      }
       pendingScanScheduled = false;
-      scanArticles();
+      if (!routeObserver?.checkNow()) {
+        scanArticles();
+      }
     });
+  }
+
+  function attachIntersectionObserver(): void {
+    if (!isEnabled || isSkippedPage()) {
+      return;
+    }
+
+    const observerGeneration = queue.currentGeneration;
+    intersectionObserver = createIntersectionObserver(
+      (entries) => {
+        routeObserver?.checkNow();
+        for (const entry of entries) {
+          if (entry.isIntersecting && observerGeneration === queue.currentGeneration) {
+            handleArticleVisible(entry.target);
+          }
+        }
+      },
+      { rootMargin: '120px 0px' },
+    );
+    scanArticles();
+  }
+
+  function detachIntersectionObserver(resetObserved: boolean): void {
+    intersectionObserver?.disconnect();
+    intersectionObserver = null;
+    if (resetObserved) {
+      observedArticles = new WeakSet<Element>();
+    }
+  }
+
+  function cancelPendingTranslations(): void {
+    queue.cancelAll();
+    for (const targets of pendingTargets.values()) {
+      targets.clear();
+    }
+    pendingTargets.clear();
+    pendingScanScheduled = false;
+  }
+
+  function handleRouteChange(nextRouteKey: string, prevRouteKey: string): void {
+    const wasSkipped = isSkippedPage(prevRouteKey);
+    currentRouteKey = nextRouteKey;
+    if (!isEnabled) {
+      return;
+    }
+
+    cancelPendingTranslations();
+    const willSkip = isSkippedPage(nextRouteKey);
+    detachIntersectionObserver(wasSkipped && !willSkip);
+    if (willSkip) {
+      return;
+    }
+
+    attachIntersectionObserver();
   }
 
   function start(): void {
@@ -223,53 +307,36 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       return;
     }
     isEnabled = true;
-
-    intersectionObserver = createIntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            handleArticleVisible(entry.target);
-          }
-        }
-      },
-      { rootMargin: '120px 0px' },
-    );
-
+    routeObserver = createRouteObserver({
+      getRouteKey,
+      onRouteChange: handleRouteChange,
+      win: deps.win ?? getDefaultRouteWindow(),
+      doc,
+      scheduleMicrotask: deps.scheduleMicrotask,
+    });
+    currentRouteKey = routeObserver.getCurrentRouteKey();
     mutationObserver = createMutationObserver(() => {
-      scheduleScan();
+      routeObserver?.checkNow();
+      if (!isSkippedPage()) {
+        scheduleScan();
+      }
     });
 
     if (doc.body) {
       mutationObserver.observe(doc.body, { childList: true, subtree: true });
     }
 
-    // Re-observe all currently mounted articles on start/re-enable
-    const articles = doc.querySelectorAll('article[data-testid="tweet"]');
-    for (const article of articles) {
-      observedArticles.add(article);
-      intersectionObserver.observe(article);
-    }
+    attachIntersectionObserver();
   }
 
   function stop(): void {
     isEnabled = false;
-    pendingScanScheduled = false;
-
-    if (intersectionObserver) {
-      intersectionObserver.disconnect();
-      intersectionObserver = null;
-    }
-    if (mutationObserver) {
-      mutationObserver.disconnect();
-      mutationObserver = null;
-    }
-
-    queue.cancelAll();
-    for (const targets of pendingTargets.values()) {
-      targets.clear();
-    }
-    pendingTargets.clear();
-    observedArticles = new WeakSet<Element>();
+    routeObserver?.disconnect();
+    routeObserver = null;
+    detachIntersectionObserver(true);
+    mutationObserver?.disconnect();
+    mutationObserver = null;
+    cancelPendingTranslations();
     restoreAllTranslations(doc);
   }
 
@@ -302,11 +369,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     bootstrap,
     start,
     stop,
+    checkRouteChange: () => routeObserver?.checkNow() ?? false,
     handleArticleVisible,
     getState: () => ({
       isEnabled,
       cacheSize: memoryCache.size,
       pendingTargetCount: pendingTargets.size,
+      currentRoute: currentRouteKey,
+      generation: queue.currentGeneration,
     }),
   };
 }
