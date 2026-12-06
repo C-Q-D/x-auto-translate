@@ -6,11 +6,19 @@ export const CACHE_SCHEMA_VERSION = 1 as const;
 export const CACHE_KEY_PREFIX = 'xat_cache:';
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_CACHE_ENTRIES = 1000;
+export const DEFAULT_CACHE_OPERATION_TIMEOUT_MS = 5_000;
+export const CACHE_EVICTION_HYSTERESIS_RATIO = 0.1;
+export const CACHE_HYSTERESIS_MIN_ENTRIES = 20;
 export const CACHE_CLEANUP_ALARM_NAME = 'xat_cache_cleanup';
 export const CACHE_CLEANUP_PERIOD_MINUTES = 60;
 
-export type CacheTier = 'free' | 'llm';
-export type TranslationProvider = 'x-native' | 'chrome-offline' | 'openai';
+export const CACHE_TIERS = ['free', 'llm'] as const;
+export type CacheTier = (typeof CACHE_TIERS)[number];
+export const TRANSLATION_PROVIDERS = ['x-native', 'chrome-offline', 'openai'] as const;
+export type TranslationProvider = (typeof TRANSLATION_PROVIDERS)[number];
+
+const cacheTiers: ReadonlySet<string> = new Set(CACHE_TIERS);
+const translationProviders: ReadonlySet<string> = new Set(TRANSLATION_PROVIDERS);
 
 export interface SourceFingerprint {
   sourceHash: string;
@@ -32,6 +40,7 @@ export interface PersistentCacheOptions {
   area?: CacheStorageAreaLike | null;
   ttlMs?: number;
   maxEntries?: number;
+  operationTimeoutMs?: number;
   now?: () => number;
 }
 
@@ -81,10 +90,11 @@ export function buildSourceFingerprint(
   comparableText: string,
   sourceTruncated: boolean,
 ): SourceFingerprint {
-  const preview = comparableText.replace(/\s+/gu, ' ').trim().replace(/(?:…|\.\.\.)+$/u, '').trim();
+  const previewText = canonicalText.trim() || comparableText;
+  const preview = previewText.replace(/\s+/gu, ' ').trim().replace(/(?:…|\.\.\.)+$/u, '').trim();
   return {
     sourceHash: computeSourceHash(canonicalText),
-    sourcePreview: Array.from(preview).slice(0, 200).join(''),
+    sourcePreview: Array.from(preview).slice(0, 400).join(''),
     sourceTruncated,
   };
 }
@@ -127,8 +137,8 @@ export function isValidCacheEntry(raw: unknown, expectedTweetId?: string): raw i
     typeof raw.sourceHash === 'string' && Boolean(raw.sourceHash.trim()) &&
     typeof raw.sourcePreview === 'string' &&
     typeof raw.sourceTruncated === 'boolean' &&
-    (raw.tier === 'free' || raw.tier === 'llm') &&
-    (raw.provider === 'x-native' || raw.provider === 'chrome-offline' || raw.provider === 'openai') &&
+    typeof raw.tier === 'string' && cacheTiers.has(raw.tier) &&
+    typeof raw.provider === 'string' && translationProviders.has(raw.provider) &&
     isPositiveTimestamp(raw.createdAt) && isPositiveTimestamp(raw.updatedAt) &&
     isValidTranslatedPost(raw.translated, raw.tweetId);
 }
@@ -143,7 +153,9 @@ export function isEntryExpired(
 
 export function isSourceCompatible(entry: TranslationCacheEntry, current: SourceFingerprint): boolean {
   if (entry.sourceHash === current.sourceHash) return true;
-  if (entry.provider !== 'x-native' || entry.sourceTruncated === current.sourceTruncated) return false;
+  if (entry.sourceTruncated === current.sourceTruncated) return false;
+  // A translation based only on the truncated DOM text cannot cover the full detail text.
+  if (entry.sourceTruncated && entry.provider !== 'x-native') return false;
 
   const shortPreview = entry.sourceTruncated ? entry.sourcePreview : current.sourcePreview;
   const fullPreview = entry.sourceTruncated ? current.sourcePreview : entry.sourcePreview;
@@ -154,30 +166,57 @@ function emptyCleanupResult(): CacheCleanupResult {
   return { removedExpired: 0, removedInvalid: 0, removedEvicted: 0 };
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  if (timeoutMs <= 0 || !Number.isFinite(timeoutMs)) return promise;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error('Cache storage operation timed out');
+      error.name = 'TimeoutError';
+      reject(error);
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 export function createPersistentTranslationCache(options: PersistentCacheOptions = {}): TranslationCacheStore {
   const area = options.area === undefined ? getDefaultCacheStorageArea() : options.area;
   const ttlMs = options.ttlMs ?? CACHE_TTL_MS;
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_CACHE_ENTRIES;
+  const operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_CACHE_OPERATION_TIMEOUT_MS;
+  const evictionTarget = maxEntries >= CACHE_HYSTERESIS_MIN_ENTRIES
+    ? Math.max(1, Math.floor(maxEntries * (1 - CACHE_EVICTION_HYSTERESIS_RATIO)))
+    : maxEntries;
   const now = options.now ?? Date.now;
-  let pendingOperation = Promise.resolve();
+  let pendingWrite = Promise.resolve();
 
-  function runInOrder<T>(operation: () => Promise<T>): Promise<T> {
-    // Keep read/modify/write operations ordered within this store, including lazy deletions.
-    const result = pendingOperation.then(operation);
-    pendingOperation = result.then(() => undefined, () => undefined);
+  function runWriteInOrder<T>(operation: () => Promise<T>): Promise<T> {
+    const result = pendingWrite.then(operation);
+    pendingWrite = result.then(() => undefined, () => undefined);
     return result;
   }
 
   async function listCacheKeys(storage: CacheStorageAreaLike): Promise<string[]> {
-    const keys = storage.getKeys ? await storage.getKeys() : Object.keys(await storage.get(null));
+    const keys = storage.getKeys
+      ? await withTimeout(storage.getKeys(), operationTimeoutMs)
+      : Object.keys(await withTimeout(storage.get(null), operationTimeoutMs));
     return keys.filter(isCacheKey);
   }
 
-  async function cleanKeys(storage: CacheStorageAreaLike, keys: string[]): Promise<CacheCleanupResult> {
+  function removeWithTimeout(storage: CacheStorageAreaLike, keys: string | string[]): Promise<void> {
+    return withTimeout(storage.remove(keys), operationTimeoutMs);
+  }
+
+  async function cleanKeys(
+    storage: CacheStorageAreaLike,
+    keys: string[],
+    targetMaxEntries = maxEntries,
+  ): Promise<CacheCleanupResult> {
     const result = emptyCleanupResult();
     if (keys.length === 0) return result;
 
-    const stored = await storage.get(keys);
+    const stored = await withTimeout(storage.get(keys), operationTimeoutMs);
     const nowMs = now();
     const toRemove: string[] = [];
     const valid: TranslationCacheEntry[] = [];
@@ -194,17 +233,17 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
         valid.push(entry);
       }
     }
-    if (valid.length > maxEntries) {
+    if (valid.length > targetMaxEntries) {
       valid.sort((a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt || a.tweetId.localeCompare(b.tweetId));
-      const evicted = valid.slice(0, valid.length - maxEntries);
+      const evicted = valid.slice(0, valid.length - targetMaxEntries);
       result.removedEvicted = evicted.length;
       for (const entry of evicted) toRemove.push(makeCacheKey(entry.tweetId));
     }
-    if (toRemove.length) await storage.remove(toRemove);
+    if (toRemove.length) await removeWithTimeout(storage, toRemove);
     return result;
   }
 
-  const getMany: TranslationCacheStore['getMany'] = (requests) => runInOrder(async () => {
+  const getMany: TranslationCacheStore['getMany'] = async (requests) => {
     const hits = new Map<string, TranslationCacheEntry>();
     if (!area || requests.length === 0) return hits;
 
@@ -213,7 +252,7 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
       const key = makeCacheKey(request.tweetId);
       if (!byKey.has(key)) byKey.set(key, request);
     }
-    const stored = await area.get([...byKey.keys()]);
+    const stored = await withTimeout(area.get([...byKey.keys()]), operationTimeoutMs);
     const nowMs = now();
     const staleKeys: string[] = [];
     for (const [key, { tweetId, source }] of byKey) {
@@ -225,20 +264,20 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
         staleKeys.push(key);
       }
     }
-    if (staleKeys.length) await area.remove(staleKeys);
+    if (staleKeys.length) await removeWithTimeout(area, staleKeys);
     return hits;
-  });
+  };
 
   return {
     async get(tweetId, source) {
       return (await getMany([{ tweetId, source }])).get(tweetId) ?? null;
     },
     getMany,
-    set: (entry) => runInOrder(async () => {
+    set: (entry) => runWriteInOrder(async () => {
       if (!area) return 'written';
 
       const key = makeCacheKey(entry.tweetId);
-      const stored = await area.get(key);
+      const stored = await withTimeout(area.get(key), operationTimeoutMs);
       const previous = stored[key];
       const nowMs = now();
       const existing = isValidCacheEntry(previous, entry.tweetId) &&
@@ -251,17 +290,17 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
         createdAt: existing?.createdAt ?? nowMs,
         updatedAt: nowMs,
       };
-      await area.set({ [key]: record });
+      await withTimeout(area.set({ [key]: record }), operationTimeoutMs);
       const keys = await listCacheKeys(area);
-      if (keys.length > maxEntries) await cleanKeys(area, keys);
+      if (keys.length > maxEntries) await cleanKeys(area, keys, evictionTarget);
       return 'written';
     }),
-    delete: (tweetId) => runInOrder(async () => {
-      await area?.remove(makeCacheKey(tweetId));
+    delete: (tweetId) => runWriteInOrder(async () => {
+      if (area) await removeWithTimeout(area, makeCacheKey(tweetId));
     }),
-    cleanupExpiredAndEvict: () => runInOrder(async () => {
+    cleanupExpiredAndEvict: () => runWriteInOrder(async () => {
       if (!area) return emptyCleanupResult();
-      return cleanKeys(area, await listCacheKeys(area));
+      return cleanKeys(area, await listCacheKeys(area), maxEntries);
     }),
   };
 }

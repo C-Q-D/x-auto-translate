@@ -79,17 +79,18 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
   const cacheStore = deps.cacheStore ?? createPersistentTranslationCache();
   const warn = deps.warn ?? console.warn;
 
-  function reportFailure(operation: string): void {
-    warn('[x-auto-translate] background operation failed', { operation });
+  function reportFailure(operation: string, err: unknown): void {
+    const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
+    warn('[x-auto-translate] background operation failed', { operation, errorName });
   }
 
   function cleanCache(): void {
-    void cacheStore.cleanupExpiredAndEvict().catch(() => reportFailure('cleanup_cache'));
+    void cacheStore.cleanupExpiredAndEvict().catch((err) => reportFailure('cleanup_cache', err));
   }
 
   function initialize(): void {
-    void initializeDefaultState(deps.storageArea).catch(() => reportFailure('initialize_enabled'));
-    void ensureCleanupAlarm(alarms).catch(() => reportFailure('create_cleanup_alarm'));
+    void initializeDefaultState(deps.storageArea).catch((err) => reportFailure('initialize_enabled', err));
+    void ensureCleanupAlarm(alarms).catch((err) => reportFailure('create_cleanup_alarm', err));
     cleanCache();
   }
 

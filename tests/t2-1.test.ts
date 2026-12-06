@@ -61,6 +61,23 @@ function loadPost(file = 'foreign-plain-and-links.html') {
   return { doc, article, ...getCandidate(article) };
 }
 
+function loadFoldedPostWithLink() {
+  const post = loadPost('folded-show-more-button.html');
+  const span = find(post.textEl, 'span');
+  span.textContent = 'The same visible English text. '.repeat(10).slice(0, 250);
+  const link = find(loadPost().textEl, 'a[href]').cloneNode(true);
+  post.textEl.replaceChildren(span, post.doc.createTextNode(' '), link, post.doc.createTextNode('...'));
+  return post;
+}
+
+function unfoldPost(post: ReturnType<typeof loadPost>): void {
+  find(post.article, foldedMarker).remove();
+  const tail = post.textEl.lastChild;
+  assert.ok(tail);
+  assert.equal(tail.nodeValue, '...');
+  tail.nodeValue = ' and the rest of the full statement.';
+}
+
 function nativeResult(tweetId: string) {
   const result = parseNativeTranslationResponse(tweetId, nativeResponse);
   assert.ok(result.ok);
@@ -144,8 +161,13 @@ test('source fingerprints retain line breaks, safe emoji and exact link targets 
 
   assert.match(computeSourceHash('😀a'), /^v1:2:[a-f0-9]{16}$/u);
   assert.notEqual(computeSourceHash('😀a'), computeSourceHash('😀b'));
-  assert.equal(buildSourceFingerprint('plain', '  one\n\t two… ', false).sourcePreview, 'one two');
-  assert.equal(buildSourceFingerprint('long', '𠮷'.repeat(201), false).sourcePreview, '𠮷'.repeat(200));
+  assert.equal(buildSourceFingerprint('  one\n\t two… ', 'ignored', false).sourcePreview, 'one two');
+  for (const canonical of ['', ' \n\t ']) {
+    const fingerprint = buildSourceFingerprint(canonical, '  fallback\n\t text... ', false);
+    assert.equal(fingerprint.sourcePreview, 'fallback text');
+    assert.equal(fingerprint.sourceHash, computeSourceHash(canonical));
+  }
+  assert.equal(buildSourceFingerprint('𠮷'.repeat(401), 'ignored', false).sourcePreview, '𠮷'.repeat(400));
 });
 
 test('writes separate cache keys and batches unique getMany keys into one storage read', async () => {
@@ -224,6 +246,91 @@ test('older Chrome falls back to full-key discovery and preserves unrelated stor
   assert.deepEqual([...rows.keys()], [STORAGE_KEYS.ENABLED, key]);
 });
 
+test('overflow evicts to 90 percent in one scan and scheduled cleanup uses the strict limit', async () => {
+  const { area, rows, gets, removals } = testStorage();
+  let nowMs = startTime;
+  const cache = createPersistentTranslationCache({ area, now: () => nowMs, maxEntries: 20 });
+  const { article, tweetId } = loadPost();
+  const entries = Array.from({ length: 23 }, (_, index) =>
+    fromFixture(article, String(BigInt(tweetId) + BigInt(index))));
+  const keys = entries.map((entry) => makeCacheKey(entry.tweetId));
+  for (const entry of entries.slice(0, 20)) {
+    assert.equal(await cache.set(entry), 'written');
+    nowMs += 1;
+  }
+  assert.deepEqual(gets, keys.slice(0, 20));
+  assert.deepEqual(removals, []);
+
+  gets.length = 0;
+  assert.equal(await cache.set(entries[20]), 'written');
+  assert.deepEqual(gets, [keys[20], keys.slice(0, 21)]);
+  assert.deepEqual(removals, [keys.slice(0, 3)]);
+  assert.deepEqual([...rows.keys()], keys.slice(3, 21));
+
+  gets.length = 0;
+  for (const entry of entries.slice(21)) {
+    nowMs += 1;
+    assert.equal(await cache.set(entry), 'written');
+  }
+  assert.deepEqual(gets, keys.slice(21));
+  assert.deepEqual([...rows.keys()], keys.slice(3));
+  assert.equal(removals.length, 1);
+
+  rows.set(keys[0], storedEntry(entries[0]));
+  assert.deepEqual(await cache.cleanupExpiredAndEvict(), { removedExpired: 0, removedInvalid: 0, removedEvicted: 1 });
+  assert.deepEqual(removals, [keys.slice(0, 3), [keys[0]]]);
+  assert.deepEqual([...rows.keys()], keys.slice(3));
+});
+
+test('a cache hit can finish before a write blocked in overflow cleanup', async () => {
+  const { area, removals } = testStorage();
+  const cache = createPersistentTranslationCache({ area, now: () => startTime, maxEntries: 1 });
+  const first = fromFixture(loadPost().article);
+  const second = fromFixture(loadPost('folded-show-more-button.html').article);
+  assert.equal(await cache.set(first), 'written');
+  const get = area.get;
+  let releaseCleanup: (() => void) | undefined;
+  const cleanup = new Promise<void>((resolve) => { releaseCleanup = resolve; });
+  let cleanupStarted = false;
+  area.get = async (keys) => {
+    if (Array.isArray(keys) && keys.length === 2) {
+      cleanupStarted = true;
+      await cleanup;
+    }
+    return get(keys);
+  };
+  const write = cache.set(second);
+  let read: Promise<void> | undefined;
+  try {
+    await settle();
+    assert.equal(cleanupStarted, true);
+    let hit: TranslationCacheEntry | null | undefined;
+    read = cache.get(second.tweetId, second).then((entry) => { hit = entry; });
+    await settle();
+    assert.deepEqual(hit, storedEntry(second));
+    assert.deepEqual(removals, []);
+  } finally {
+    releaseCleanup?.();
+    await Promise.all([read, write]);
+  }
+  assert.equal(await write, 'written');
+  assert.deepEqual(removals, [[makeCacheKey(first.tweetId)]]);
+});
+
+test('a timed-out key scan rejects the write and releases the next queued write', async () => {
+  const { area, rows, removals } = testStorage();
+  area.getKeys = () => new Promise(() => {});
+  const cache = createPersistentTranslationCache({ area, now: () => startTime, operationTimeoutMs: 20 });
+  const entry = fromFixture(loadPost().article);
+  const key = makeCacheKey(entry.tweetId);
+  const write = cache.set(entry);
+  const remove = cache.delete(entry.tweetId);
+  await assert.rejects(write, { name: 'TimeoutError' });
+  await remove;
+  assert.deepEqual(removals, [[key]]);
+  assert.equal(rows.has(key), false);
+});
+
 test('changing authored text or only the safe href deletes the previous fingerprint and permits a fresh write', async (t) => {
   for (const edit of ['text', 'href'] as const) {
     await t.test(edit, async () => {
@@ -241,7 +348,7 @@ test('changing authored text or only the safe href deletes the previous fingerpr
         anchor.setAttribute('href', `${anchor.getAttribute('href')}Edited`);
       }
       const after = fromFixture(article);
-      if (edit === 'href') assert.equal(after.sourcePreview, before.sourcePreview);
+      if (edit === 'href') assert.notEqual(after.sourcePreview, before.sourcePreview);
       assert.notEqual(after.sourceHash, before.sourceHash);
       assert.equal(await cache.get(tweetId, after), null);
       assert.deepEqual(removals, [[makeCacheKey(tweetId)]]);
@@ -292,6 +399,49 @@ test('visible folded markers permit X-native list/detail reuse but offline trunc
   assert.equal(await cache.get(tweetId, full), null);
   assert.deepEqual(removals, [[makeCacheKey(tweetId)]]);
   assert.equal(rows.has(makeCacheKey(tweetId)), false);
+});
+
+test('folded and full X-native sources reuse only matching visible text and link targets', async (t) => {
+  for (const edit of ['none', 'href', 'text after 200'] as const) {
+    await t.test(edit, async () => {
+      const post = loadFoldedPostWithLink();
+      const { article, textEl, tweetId } = post;
+      const { area, rows, removals } = testStorage();
+      const cache = createPersistentTranslationCache({ area, now: () => startTime });
+      const folded = fromFixture(article);
+      const key = makeCacheKey(tweetId);
+      const link = find(textEl, 'a[href]');
+      const label = link.textContent;
+      assert.equal(folded.sourceTruncated, true);
+      assert.ok(folded.sourcePreview.includes(`[href:${link.getAttribute('href')}]`));
+      assert.equal(await cache.set(folded), 'written');
+
+      unfoldPost(post);
+      if (edit === 'href') {
+        link.setAttribute('href', 'https://t.co/changedTarget');
+        assert.equal(link.textContent, label);
+      } else if (edit === 'text after 200') {
+        const span = find(textEl, 'span');
+        const text = span.textContent ?? '';
+        assert.ok(text.length > 230);
+        span.textContent = `${text.slice(0, 229)}X${text.slice(230)}`;
+      }
+      const full = fromFixture(article);
+      assert.equal(full.sourceTruncated, false);
+      assert.notEqual(full.sourceHash, folded.sourceHash);
+      assert.equal(full.sourcePreview.slice(0, 200), folded.sourcePreview.slice(0, 200));
+      if (edit === 'none') {
+        assert.deepEqual(await cache.get(tweetId, full), storedEntry(folded));
+        assert.equal(await cache.set(full), 'written');
+        assert.deepEqual(await cache.get(tweetId, folded), storedEntry(full));
+        assert.deepEqual(removals, []);
+      } else {
+        assert.equal(await cache.get(tweetId, full), null);
+        assert.deepEqual(removals, [[key]]);
+        assert.equal(rows.has(key), false);
+      }
+    });
+  }
 });
 
 test('LLM cache priority survives a concurrent free write and accepts free updates after edits or expiry', async () => {
@@ -443,6 +593,36 @@ test('background synchronously registers lifecycle, alarm and messaging listener
   assert.deepEqual(warnings, []);
 });
 
+test('background failures report error names without storage or alarm error details', async () => {
+  const { area } = testStorage();
+  const installed: Array<() => void> = [];
+  const warnings: Array<{ message: string; context: Record<string, unknown> }> = [];
+  area.get = async () => { throw new TypeError('SECRET_ENABLED'); };
+  area.getKeys = async () => { throw new RangeError('SECRET_CACHE'); };
+  registerBackgroundListeners({
+    storageArea: area,
+    cacheStore: createPersistentTranslationCache({ area }),
+    runtime: {
+      onInstalled: { addListener: (listener) => installed.push(listener) },
+      onMessage: { addListener() {} },
+    },
+    alarms: {
+      async create() { throw 'SECRET_ALARM'; },
+      onAlarm: { addListener() {} },
+    },
+    warn: (message, context) => warnings.push({ message, context }),
+  });
+  installed[0]();
+  await settle();
+  const contexts = warnings.map(({ context }) => context);
+  assert.deepEqual(contexts.sort((a, b) => String(a.operation).localeCompare(String(b.operation))), [
+    { operation: 'cleanup_cache', errorName: 'RangeError' },
+    { operation: 'create_cleanup_alarm', errorName: 'UnknownError' },
+    { operation: 'initialize_enabled', errorName: 'TypeError' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(warnings), /SECRET_/u);
+});
+
 function startController(
   post: ReturnType<typeof loadPost>,
   persistentCache: TranslationCacheStore,
@@ -453,6 +633,7 @@ function startController(
   const win = new EventTarget();
   const calls: string[] = [];
   const warnings: Record<string, unknown>[] = [];
+  const warningMessages: string[] = [];
   const controller = createContentController({
     doc: post.doc, win, persistentCache, now,
     getRouteKey: () => route,
@@ -466,11 +647,14 @@ function startController(
       onTranslate?.(tweetId);
       return nativeResult(tweetId);
     },
-    warn: (_message, context) => warnings.push(context),
+    warn: (message, context) => {
+      warningMessages.push(message);
+      warnings.push(context);
+    },
   });
   controller.start();
   return {
-    controller, calls, warnings,
+    controller, calls, warnings, warningMessages,
     navigate(next: string) {
       route = next;
       win.dispatchEvent(new Event('popstate'));
@@ -577,6 +761,37 @@ test('a preloaded LLM entry renders on refresh and from the hot cache without a 
   controller.stop();
 });
 
+test('a full detail LLM translation renders in the folded list and rejects a free overwrite', async () => {
+  const { area, rows, writes, removals } = testStorage();
+  const now = () => startTime;
+  const cache = createPersistentTranslationCache({ area, now });
+  const folded = loadFoldedPostWithLink();
+  const detail = loadFoldedPostWithLink();
+  unfoldPost(detail);
+  const free = fromFixture(folded.article);
+  const full = fromFixture(detail.article);
+  const llm = {
+    ...full, tier: 'llm', provider: 'openai',
+    translated: { ...full.translated, text: `详情全文大模型译文\n${full.translated.text}` },
+  } as const;
+  assert.equal(free.sourceTruncated, true);
+  assert.equal(llm.sourceTruncated, false);
+  assert.notEqual(llm.sourceHash, free.sourceHash);
+  assert.equal(await cache.set(llm), 'written');
+  const { controller, calls } = startController(folded, cache, now);
+
+  controller.handleArticleVisible(folded.article);
+  await settle();
+  assert.match(checkRendered(folded.article).textContent ?? '', /详情全文大模型译文/u);
+  assert.deepEqual(calls, []);
+  assert.equal(await cache.set(free), 'skipped_llm_priority');
+  const key = makeCacheKey(folded.tweetId);
+  assert.deepEqual(rows.get(key), storedEntry(llm));
+  assert.deepEqual(writes, [[key]]);
+  assert.deepEqual(removals, []);
+  controller.stop();
+});
+
 test('a hot cache entry expires on remount and is cleared before retranslation', async () => {
   const { area, rows, removals } = testStorage();
   let nowMs = startTime;
@@ -604,6 +819,113 @@ test('a hot cache entry expires on remount and is cleared before retranslation',
   assert.deepEqual(rows.get(key), storedEntry(entry, nowMs));
   checkRendered(clone);
   controller.stop();
+});
+
+test('an expired tab-local entry never deletes a newer shared free or LLM translation', async (t) => {
+  for (const [tier, remount] of [['free', true], ['llm', true], ['llm', false]] as const) {
+    await t.test(`${tier} on ${remount ? 'remount' : 'the same DOM node'}`, async () => {
+      const { area, rows, removals, writes } = testStorage();
+      let nowMs = startTime;
+      const now = () => nowMs;
+      const tabA = createPersistentTranslationCache({ area, now });
+      const tabB = createPersistentTranslationCache({ area, now });
+      const post = loadPost();
+      const copy = post.article.cloneNode(true) as Element;
+      const original = fromFixture(post.article);
+      const key = makeCacheKey(post.tweetId);
+      assert.equal(await tabA.set(original), 'written');
+      const { controller, calls } = startController(post, tabA, now);
+      controller.handleArticleVisible(post.article);
+      await settle();
+      assert.equal(controller.getState().cacheSize, 1);
+      const previousBody = checkRendered(post.article);
+      assert.doesNotMatch(previousBody.textContent ?? '', /标签页 B 的新译文/u);
+
+      const fresh = {
+        ...original, tier, provider: tier === 'llm' ? 'openai' : 'x-native',
+        translated: { ...original.translated, text: `标签页 B 的新译文\n${original.translated.text}` },
+      } as const;
+      nowMs += day - 1;
+      assert.equal(await tabB.set(fresh), 'written');
+      const freshRecord = { ...storedEntry(fresh, nowMs), createdAt: startTime };
+      nowMs += 1;
+
+      const target = remount ? copy : post.article;
+      if (remount) {
+        post.article.remove();
+        post.doc.body.appendChild(copy);
+      }
+      controller.handleArticleVisible(target);
+      if (!remount) assert.notEqual(post.textEl.style.display, 'none');
+      await settle();
+      const freshBody = checkRendered(target);
+      assert.notEqual(freshBody, previousBody);
+      assert.match(freshBody.textContent ?? '', /标签页 B 的新译文/u);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(removals, []);
+      assert.deepEqual(writes, [[key], [key]]);
+      assert.deepEqual(rows.get(key), freshRecord);
+      controller.stop();
+    });
+  }
+});
+
+test('a mounted translation is kept until its exact expiry or an in-place text or link edit', async (t) => {
+  for (const change of ['expiry', 'text', 'href'] as const) {
+    await t.test(change, async () => {
+      const { area, rows, gets, removals } = testStorage();
+      let nowMs = startTime;
+      const now = () => nowMs;
+      const post = loadPost();
+      const { article, doc, textEl, tweetId } = post;
+      textEl.style.display = 'inline-block';
+      const cache = createPersistentTranslationCache({ area, now });
+      const before = sourceOf(article);
+      const { controller, calls } = startController(post, cache, now);
+      controller.handleArticleVisible(article);
+      await settle();
+      checkRendered(article);
+      assert.deepEqual(calls, [tweetId]);
+      const previousRoot = find(article, '[data-xat-root]');
+      const toggle = find<HTMLButtonElement>(previousRoot, 'button[data-xat-toggle]');
+      toggle.click();
+      const readsBeforeReentry = gets.length;
+      nowMs += day - 1;
+      controller.handleArticleVisible(article);
+      await settle();
+      assert.deepEqual(calls, [tweetId]);
+      assert.equal(gets.length, readsBeforeReentry);
+      assert.equal(textEl.nextElementSibling, previousRoot);
+      assert.equal(toggle.textContent, '看译文');
+      assert.equal(textEl.style.display, 'inline-block');
+      toggle.click();
+      assert.equal(textEl.style.display, 'none');
+
+      if (change === 'expiry') {
+        nowMs += 1;
+      } else if (change === 'text') {
+        textEl.prepend(doc.createTextNode('Edited introduction. '));
+      } else {
+        find(textEl, 'a[href]').setAttribute('href', 'https://t.co/editedLink');
+      }
+      const after = sourceOf(article);
+      if (change !== 'expiry') assert.notEqual(after.sourceHash, before.sourceHash);
+      controller.handleArticleVisible(article);
+      assert.equal(textEl.style.display, 'inline-block');
+      assert.equal(textEl.hasAttribute('data-xat-hidden'), false);
+      assert.equal(textEl.hasAttribute('data-xat-prev-display'), false);
+      await settle();
+      assert.deepEqual(calls, [tweetId, tweetId]);
+      assert.equal(getCandidate(article).textEl, textEl);
+      assert.equal(article.querySelectorAll('[data-xat-root]').length, 1);
+      assert.notEqual(textEl.nextElementSibling, previousRoot);
+      assert.equal(textEl.style.display, 'none');
+      checkRendered(article);
+      assert.deepEqual(removals, [[makeCacheKey(tweetId)]]);
+      assert.deepEqual(rows.get(makeCacheKey(tweetId)), storedEntry(fromFixture(article), nowMs));
+      controller.stop();
+    });
+  }
 });
 
 function holdLookups(cache: TranslationCacheStore) {
@@ -638,6 +960,45 @@ test('pending lookup deduplicates a tweet across attached nodes and does not ren
   checkRendered(post.article);
   checkRendered(copy);
   assert.equal(detached.querySelector('[data-xat-root]'), null);
+  assert.deepEqual(calls, []);
+  controller.stop();
+});
+
+test('pending cache lookups prune disconnected targets before evicting the oldest live lookup', async () => {
+  const now = () => startTime;
+  const { store, reads } = holdLookups(createPersistentTranslationCache({ area: testStorage().area, now }));
+  const post = loadPost();
+  const { controller, calls } = startController(post, store, now);
+  const articles = Array.from({ length: 102 }, (_, index) => {
+    const article = post.article.cloneNode(true) as Element;
+    const id = String(BigInt(post.tweetId) + BigInt(index + 1));
+    find(article, 'a[href*="/status/"]').setAttribute('href', `/sample_org/status/${id}`);
+    return article;
+  });
+  function show(article: Element): void {
+    post.doc.body.appendChild(article);
+    controller.handleArticleVisible(article);
+  }
+
+  for (const article of articles.slice(0, 100)) show(article);
+  assert.equal(reads.length, 100);
+  const detached = articles[50];
+  detached.remove();
+  show(articles[100]);
+  post.doc.body.appendChild(detached);
+  show(articles[101]);
+  assert.equal(reads.length, 102);
+
+  for (const index of [0, 1, 50, 101]) {
+    const entry = storedEntry(fromFixture(articles[index]));
+    assert.equal(reads[index].tweetId, entry.tweetId);
+    reads[index].resolve(entry);
+  }
+  await settle();
+  assert.equal(articles[0].querySelector('[data-xat-root]'), null);
+  assert.equal(detached.querySelector('[data-xat-root]'), null);
+  checkRendered(articles[1]);
+  checkRendered(articles[101]);
   assert.deepEqual(calls, []);
   controller.stop();
 });
@@ -679,14 +1040,45 @@ test('storage failures fall back to translation and emit only redacted operation
     set: async () => { throw new Error('token=SECRET_FROM_WRITE'); },
   };
   const post = loadPost();
-  const { controller, calls, warnings } = startController(post, store, now);
+  const { controller, calls, warnings, warningMessages } = startController(post, store, now);
   controller.handleArticleVisible(post.article);
   await settle();
   assert.deepEqual(calls, [post.tweetId]);
   checkRendered(post.article);
   assert.deepEqual(warnings, [
-    { tweetId: post.tweetId, operation: 'get' },
-    { tweetId: post.tweetId, operation: 'set' },
+    { tweetId: post.tweetId, operation: 'get', errorName: 'Error' },
+    { tweetId: post.tweetId, operation: 'set', errorName: 'Error' },
   ]);
+  assert.doesNotMatch(JSON.stringify({ warnings, warningMessages }), /SECRET_FROM_READ|SECRET_FROM_WRITE/u);
+  controller.stop();
+});
+
+test('a stalled storage read times out and the controller renders through the translation fallback', { timeout: 1000 }, async () => {
+  const { area, rows } = testStorage();
+  const get = area.get;
+  let stalledReads = 0;
+  area.get = (keys) => {
+    if (!Array.isArray(keys)) return get(keys);
+    stalledReads += 1;
+    return new Promise(() => {});
+  };
+  const now = () => startTime;
+  const cache = createPersistentTranslationCache({ area, now, operationTimeoutMs: 20 });
+  const post = loadPost();
+  const entry = fromFixture(post.article);
+  await assert.rejects(cache.get(post.tweetId, entry), { name: 'TimeoutError' });
+
+  let markTranslated: (() => void) | undefined;
+  const translated = new Promise<void>((resolve) => { markTranslated = resolve; });
+  const { controller, calls, warnings } = startController(post, cache, now, () => markTranslated?.());
+  controller.handleArticleVisible(post.article);
+  assert.deepEqual(calls, []);
+  await translated;
+  await settle();
+  assert.equal(stalledReads, 2);
+  assert.deepEqual(calls, [post.tweetId]);
+  assert.deepEqual(warnings, [{ tweetId: post.tweetId, operation: 'get', errorName: 'TimeoutError' }]);
+  checkRendered(post.article);
+  assert.deepEqual(rows.get(makeCacheKey(post.tweetId)), storedEntry(entry));
   controller.stop();
 });
