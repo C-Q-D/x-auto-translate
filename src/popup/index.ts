@@ -11,6 +11,7 @@ import {
 
 type SendMessageFn = (message: ExtensionMessage) => Promise<ExtensionResponse | null | undefined>;
 type BatchErrorKind = 'empty' | 'overflow' | 'invalid';
+type LoadResult<T> = { ok: true; value: T } | { ok: false; fallback: T };
 
 export interface PopupDeps {
   doc?: Document;
@@ -44,6 +45,20 @@ function renderState(toggle: HTMLInputElement, status: HTMLElement, enabled: boo
   status.textContent = enabled ? '已开启（自动翻译外语推文）' : '已暂停（页面已还原原文）';
 }
 
+function renderToggleFailure(
+  toggle: HTMLInputElement,
+  status: HTMLElement,
+  previousEnabled: boolean,
+  known: boolean,
+): void {
+  toggle.checked = previousEnabled;
+  if (!known) {
+    status.textContent = '保存失败，当前状态未知，请重试切换';
+    return;
+  }
+  status.textContent = previousEnabled ? '保存失败，仍保持已开启' : '保存失败，仍保持已暂停';
+}
+
 function classifyBatchError(raw: string): BatchErrorKind {
   if (raw === '') return 'empty';
   if (/^[1-9]\d*$/u.test(raw)) return 'overflow';
@@ -58,15 +73,25 @@ function formatSavedBatchText(batchSize: number): string {
   return `已保存：每批最多 ${batchSize} 条（对后续新批次生效）`;
 }
 
-function formatBatchErrorText(kind: BatchErrorKind, fallbackBatchSize: number): string {
+function formatBatchErrorText(kind: BatchErrorKind, knownBatchSize: number | null): string {
+  const suffix = knownBatchSize === null
+    ? '当前配置读取失败，尚未覆盖原值'
+    : `当前仍沿用 ${knownBatchSize} 条`;
   switch (kind) {
     case 'empty':
-      return `请输入大于 0 的整数，当前仍沿用 ${fallbackBatchSize} 条`;
+      return `请输入大于 0 的整数，${suffix}`;
     case 'overflow':
-      return `数值过大，请输入安全范围内的正整数，当前仍沿用 ${fallbackBatchSize} 条`;
+      return `数值过大，请输入安全范围内的正整数，${suffix}`;
     case 'invalid':
-      return `仅支持正整数（如 20），不支持 0、负数、小数或非数字，当前仍沿用 ${fallbackBatchSize} 条`;
+      return `仅支持正整数（如 20），不支持 0、负数、小数或非数字，${suffix}`;
   }
+}
+
+function formatBatchSaveFailureText(knownBatchSize: number | null): string {
+  if (knownBatchSize === null) {
+    return '保存失败，当前配置未知，尚未覆盖原值';
+  }
+  return `保存失败，当前仍沿用 ${knownBatchSize} 条`;
 }
 
 function setBatchFeedback(
@@ -99,42 +124,58 @@ async function sendToBackground(message: ExtensionMessage): Promise<ExtensionRes
   }
 }
 
+async function sendMessageSafely(
+  sendMessage: SendMessageFn,
+  message: ExtensionMessage,
+): Promise<ExtensionResponse | null> {
+  try {
+    const response = await sendMessage(message);
+    return response ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function loadInitialEnabled(
   sendMessage: SendMessageFn,
   readEnabledFn: () => Promise<boolean>,
-): Promise<boolean> {
-  try {
-    const response = await sendMessage({ type: 'GET_ENABLED' });
-    if (response == null) {
-      const stored = await readEnabledFn();
-      return typeof stored === 'boolean' ? stored : DEFAULT_ENABLED;
-    }
-    if (response.ok && 'enabled' in response && typeof response.enabled === 'boolean') {
-      return response.enabled;
-    }
-    return DEFAULT_ENABLED;
-  } catch {
-    return DEFAULT_ENABLED;
+): Promise<LoadResult<boolean>> {
+  const response = await sendMessageSafely(sendMessage, { type: 'GET_ENABLED' });
+  if (response !== null && response.ok && 'enabled' in response && typeof response.enabled === 'boolean') {
+    return { ok: true, value: response.enabled };
   }
+  try {
+    const stored = await readEnabledFn();
+    if (typeof stored === 'boolean') {
+      return { ok: true, value: stored };
+    }
+  } catch {
+    // Both background and local read failed; expose explicit error state.
+  }
+  return { ok: false, fallback: DEFAULT_ENABLED };
 }
 
 async function loadInitialBatchSize(
   sendMessage: SendMessageFn,
   readBatchSizeFn: () => Promise<number>,
-): Promise<number> {
-  try {
-    const response = await sendMessage({ type: 'GET_BATCH_SIZE' });
-    if (response == null) {
-      const stored = await readBatchSizeFn();
-      return typeof stored === 'number' ? (parseBatchSize(stored) ?? DEFAULT_BATCH_SIZE) : DEFAULT_BATCH_SIZE;
+): Promise<LoadResult<number>> {
+  const response = await sendMessageSafely(sendMessage, { type: 'GET_BATCH_SIZE' });
+  if (response !== null && response.ok && 'batchSize' in response && typeof response.batchSize === 'number') {
+    const parsed = parseBatchSize(response.batchSize);
+    if (parsed !== null) {
+      return { ok: true, value: parsed };
     }
-    if (response.ok && 'batchSize' in response && typeof response.batchSize === 'number') {
-      return parseBatchSize(response.batchSize) ?? DEFAULT_BATCH_SIZE;
-    }
-    return DEFAULT_BATCH_SIZE;
-  } catch {
-    return DEFAULT_BATCH_SIZE;
   }
+  try {
+    const stored = await readBatchSizeFn();
+    const parsed = typeof stored === 'number' ? parseBatchSize(stored) : null;
+    if (parsed !== null) {
+      return { ok: true, value: parsed };
+    }
+  } catch {
+    // Both background and local read failed; expose explicit error state.
+  }
+  return { ok: false, fallback: DEFAULT_BATCH_SIZE };
 }
 
 export async function initPopup(deps?: PopupDeps): Promise<void> {
@@ -149,93 +190,155 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
   toggle.disabled = true;
   batchInput.disabled = true;
 
+  let loadedEnabledKnown = false;
   let lastEnabled = DEFAULT_ENABLED;
+  let loadedBatchSizeKnown = false;
   let lastValidBatchSize = DEFAULT_BATCH_SIZE;
 
   try {
-    const [initialEnabled, initialBatchSize] = await Promise.all([
+    const [enabledResult, batchResult] = await Promise.all([
       loadInitialEnabled(sendMessage, readEnabledFn),
       loadInitialBatchSize(sendMessage, readBatchSizeFn),
     ]);
-    lastEnabled = initialEnabled;
-    lastValidBatchSize = initialBatchSize;
 
-    renderState(toggle, status, lastEnabled);
-    batchInput.value = String(lastValidBatchSize);
-    setBatchFeedback(batchInput, batchFeedback, false, formatCurrentBatchText(lastValidBatchSize));
+    if (enabledResult.ok) {
+      loadedEnabledKnown = true;
+      lastEnabled = enabledResult.value;
+      renderState(toggle, status, lastEnabled);
+    } else {
+      loadedEnabledKnown = false;
+      lastEnabled = enabledResult.fallback;
+      toggle.checked = lastEnabled;
+      status.textContent = '读取开关状态失败，请重试切换';
+    }
+
+    if (batchResult.ok) {
+      loadedBatchSizeKnown = true;
+      lastValidBatchSize = batchResult.value;
+      batchInput.value = String(lastValidBatchSize);
+      setBatchFeedback(batchInput, batchFeedback, false, formatCurrentBatchText(lastValidBatchSize));
+    } else {
+      loadedBatchSizeKnown = false;
+      lastValidBatchSize = batchResult.fallback;
+      batchInput.value = '';
+      batchInput.setAttribute('aria-invalid', 'false');
+      batchInput.classList.remove('is-invalid');
+      batchFeedback.classList.add('is-error');
+      batchFeedback.textContent = '读取当前配置失败，可输入新正整数保存';
+    }
   } finally {
     toggle.disabled = false;
     batchInput.disabled = false;
   }
 
   let saveSeq = 0;
-  let pendingWriteSeq = 0;
-  let pendingTargetBatchSize: number | null = null;
+  let latestCommittedSeq = 0;
+  let latestFallbackWriteSeq = 0;
+  let pendingWriteCount = 0;
   let activeErrorKind: BatchErrorKind | null = null;
-  let writeChain: Promise<void> = Promise.resolve();
+  let saveErrorActive = false;
+  let fallbackWriteChain: Promise<void> = Promise.resolve();
+
+  const enqueueFallbackWrite = (seq: number, batchSize: number): Promise<boolean> => {
+    const run = fallbackWriteChain.then(async (): Promise<boolean> => {
+      if (seq <= latestCommittedSeq || seq < latestFallbackWriteSeq) {
+        return false;
+      }
+      latestFallbackWriteSeq = seq;
+      await writeBatchSizeFn(batchSize);
+      return true;
+    });
+    fallbackWriteChain = run.then(() => undefined, () => undefined);
+    return run;
+  };
 
   const processBatchInput = (): void => {
     const raw = batchInput.value;
     const parsed = parseBatchSize(raw);
     saveSeq += 1;
     const seq = saveSeq;
+    saveErrorActive = false;
 
     if (parsed === null) {
       const errorKind = classifyBatchError(raw);
       activeErrorKind = errorKind;
-      setBatchFeedback(batchInput, batchFeedback, true, formatBatchErrorText(errorKind, lastValidBatchSize));
+      setBatchFeedback(
+        batchInput,
+        batchFeedback,
+        true,
+        formatBatchErrorText(errorKind, loadedBatchSizeKnown ? lastValidBatchSize : null),
+      );
       return;
     }
 
     activeErrorKind = null;
-    if (parsed === lastValidBatchSize && pendingTargetBatchSize === null) {
+    if (loadedBatchSizeKnown && parsed === lastValidBatchSize && pendingWriteCount === 0) {
       setBatchFeedback(batchInput, batchFeedback, false, formatCurrentBatchText(lastValidBatchSize));
       return;
     }
 
     setBatchFeedback(batchInput, batchFeedback, false, '保存中…');
-    pendingTargetBatchSize = parsed;
-    pendingWriteSeq = seq;
+    pendingWriteCount += 1;
 
-    const op = async (): Promise<void> => {
+    let sendPromise: Promise<ExtensionResponse | null | undefined>;
+    try {
+      sendPromise = Promise.resolve(sendMessage({ type: 'SET_BATCH_SIZE', batchSize: parsed }));
+    } catch (err) {
+      sendPromise = Promise.reject(err);
+    }
+
+    void (async (): Promise<void> => {
       let saved = false;
       try {
-        const resp = await sendMessage({ type: 'SET_BATCH_SIZE', batchSize: parsed });
+        const resp = await sendPromise;
         if (resp == null) {
-          await writeBatchSizeFn(parsed);
-          saved = true;
+          saved = await enqueueFallbackWrite(seq, parsed);
         } else if (resp.ok) {
           saved = true;
         }
       } catch {
         saved = false;
-      }
-
-      if (pendingWriteSeq === seq) {
-        pendingTargetBatchSize = null;
+      } finally {
+        pendingWriteCount -= 1;
       }
 
       if (saved) {
-        lastValidBatchSize = parsed;
-        if (seq === saveSeq) {
-          setBatchFeedback(batchInput, batchFeedback, false, formatSavedBatchText(parsed));
-        } else if (activeErrorKind !== null) {
-          setBatchFeedback(
-            batchInput,
-            batchFeedback,
-            true,
-            formatBatchErrorText(activeErrorKind, lastValidBatchSize),
-          );
+        if (seq > latestCommittedSeq) {
+          latestCommittedSeq = seq;
+          lastValidBatchSize = parsed;
+          loadedBatchSizeKnown = true;
+          if (seq === saveSeq) {
+            saveErrorActive = false;
+            setBatchFeedback(batchInput, batchFeedback, false, formatSavedBatchText(parsed));
+          } else if (activeErrorKind !== null) {
+            setBatchFeedback(
+              batchInput,
+              batchFeedback,
+              true,
+              formatBatchErrorText(activeErrorKind, lastValidBatchSize),
+            );
+          } else if (saveErrorActive) {
+            setBatchFeedback(
+              batchInput,
+              batchFeedback,
+              true,
+              formatBatchSaveFailureText(lastValidBatchSize),
+            );
+          }
         }
         return;
       }
 
       if (seq === saveSeq) {
-        setBatchFeedback(batchInput, batchFeedback, true, `保存失败，当前仍沿用 ${lastValidBatchSize} 条`);
+        saveErrorActive = true;
+        setBatchFeedback(
+          batchInput,
+          batchFeedback,
+          true,
+          formatBatchSaveFailureText(loadedBatchSizeKnown ? lastValidBatchSize : null),
+        );
       }
-    };
-
-    writeChain = writeChain.then(op).then(() => undefined, () => undefined);
+    })();
   };
 
   const handleBatchEvent = (event: Event): void => {
@@ -250,6 +353,8 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
 
   toggle.addEventListener('change', () => {
     void (async () => {
+      const previousEnabled = lastEnabled;
+      const previousKnown = loadedEnabledKnown;
       const nextEnabled = toggle.checked;
       toggle.disabled = true;
       try {
@@ -257,13 +362,14 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
         if (updateResp == null) {
           await writeEnabledFn(nextEnabled);
         } else if (!updateResp.ok) {
-          renderState(toggle, status, lastEnabled);
+          renderToggleFailure(toggle, status, previousEnabled, previousKnown);
           return;
         }
         lastEnabled = nextEnabled;
+        loadedEnabledKnown = true;
         renderState(toggle, status, nextEnabled);
       } catch {
-        renderState(toggle, status, lastEnabled);
+        renderToggleFailure(toggle, status, previousEnabled, previousKnown);
       } finally {
         toggle.disabled = false;
       }

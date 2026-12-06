@@ -151,6 +151,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   let pendingScanScheduled = false;
   let scanCommitTail = Promise.resolve();
   let scanCommitPending = false;
+  let standbyRefreshPending = false;
 
   function readScrollY(): number | undefined {
     const scrollY = deps.win ? deps.win.scrollY : typeof window === 'undefined' ? undefined : window.scrollY;
@@ -159,7 +160,9 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
   function syncQueueCapacity(): void {
     if (deps.maxPendingQueue !== undefined) return;
-    const nextCap = Math.max(50, configuredBatchSize, scheduler.currentBatchLimit, queue.pendingCount);
+    const batchLimit = scheduler.currentBatchLimit;
+    const pendingAndNextBatch = Math.min(Number.MAX_SAFE_INTEGER, queue.pendingCount + batchLimit);
+    const nextCap = Math.max(50, configuredBatchSize, batchLimit, pendingAndNextBatch);
     queue.setMaxPending(nextCap);
     maxPendingCacheLookups = Math.max(100, nextCap > Number.MAX_SAFE_INTEGER / 2 ? Number.MAX_SAFE_INTEGER : nextCap * 2);
   }
@@ -351,14 +354,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     mountCachedTranslation(textEl, cached);
   }
 
-  function admitOrPark(tweetId: string, { article, textEl, source }: StandbyTarget): void {
+  function admitOrPark(tweetId: string, { article, textEl, source }: StandbyTarget, fromStandby = false): void {
     if (!article.isConnected || !textEl.isConnected || !textEl.parentElement) return;
     if (pendingTargets.has(tweetId)) {
       scheduler.syncMemberArticle(tweetId, article);
       enqueueTranslation(tweetId, textEl, source);
       return;
     }
-    const admission = scheduler.registerMiss(tweetId, article, textEl, source);
+    const admission = scheduler.registerMiss(tweetId, article, textEl, source, standbyRefreshPending && !fromStandby);
     if (admission.openedNewBatch) syncQueueCapacity();
     if (admission.action === 'admit') enqueueTranslation(tweetId, textEl, source);
   }
@@ -373,62 +376,38 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       (root.getAttribute('data-xat-state') === 'translated' || root.getAttribute('data-xat-state') === 'failed');
   }
 
-  function tryAdmitStandby(item: StandbyItem): boolean {
-    syncQueueCapacity();
-    const { tweetId, targets } = item;
-    const alreadyPending = pendingTargets.has(tweetId);
-    const admittedTargets: StandbyTarget[] = [];
-    for (const { article, textEl } of targets) {
-      if (!article.isConnected || !textEl.isConnected || pendingMountFrames.has(textEl) || hasSettledRoot(tweetId, textEl)) continue;
-      const candidate = extractFeedCandidate(article);
-      if (candidate?.tweetId !== tweetId || candidate.textEl !== textEl) continue;
-      const source = fingerprintSource(textEl, candidate.isTruncated);
-      const cached = readMemoryCache(tweetId, source);
-      if (cached) {
-        mountCacheHit(tweetId, article, textEl, cached);
-        continue;
-      }
-      const lookup = getCacheLookup(tweetId);
-      if (lookup) {
-        lookup.targets.add(textEl);
-        continue;
-      }
-      const pending = pendingTargets.get(tweetId);
-      if (pending?.has(textEl)) continue;
-      enqueueTranslation(tweetId, textEl, source);
-      admittedTargets.push({ article, textEl, source });
-    }
-    item.targets = admittedTargets;
-    return !alreadyPending && admittedTargets.length > 0;
+  function getLiveLookupTarget(tweetId: string, textEl: HTMLElement): StandbyTarget | undefined {
+    if (!textEl.isConnected || pendingMountFrames.has(textEl) || hasSettledRoot(tweetId, textEl)) return;
+    const article = textEl.closest(ARTICLE_SELECTOR);
+    if (!article) return;
+    const candidate = extractFeedCandidate(article);
+    if (candidate?.tweetId !== tweetId || candidate.textEl !== textEl) return;
+    return { article, textEl, source: fingerprintSource(textEl, candidate.isTruncated) };
   }
 
   function checkBatchUnlock(): void {
-    if (!scheduler.isCurrentBatchFull() || !scheduler.shouldUnlock(false)) return;
-    if (scheduler.unlockNextBatch(tryAdmitStandby).openedNewBatch) syncQueueCapacity();
+    if (standbyRefreshPending || !scheduler.isCurrentBatchFull() || !scheduler.shouldUnlock(false)) return;
+    if (scheduler.unlockNextBatch().openedNewBatch) wakeStandby();
   }
 
-  function commitLookup(lookup: CacheLookup, persisted: TranslationCacheEntry | null, generation: number): void {
+  function commitLookup(lookup: CacheLookup, persisted: TranslationCacheEntry | null, generation: number, fromStandby = false): void {
     const { tweetId, source, targets } = lookup;
     if (!isCurrentRun(generation) || pendingCacheLookups.get(tweetId) !== lookup) return;
     pendingCacheLookups.delete(tweetId);
 
-    for (const target of targets) {
-      if (!target.isConnected || !target.parentElement || pendingMountFrames.has(target) || hasSettledRoot(tweetId, target)) continue;
-
-      const article = target.closest(ARTICLE_SELECTOR);
-      if (!article) continue;
-      const candidate = extractFeedCandidate(article);
-      if (candidate?.tweetId !== tweetId || candidate.textEl !== target) continue;
-      const currentSource = fingerprintSource(target, candidate.isTruncated);
+    for (const textEl of targets) {
+      const target = getLiveLookupTarget(tweetId, textEl);
+      if (!target) continue;
+      const { article, source: currentSource } = target;
       if (persisted && canUseCachedEntry(persisted, currentSource)) {
         const cached = setMemoryCache(persisted);
-        mountCacheHit(tweetId, article, target, cached);
+        mountCacheHit(tweetId, article, textEl, cached);
       } else if (source.sourceHash !== currentSource.sourceHash || source.sourceTruncated !== currentSource.sourceTruncated) {
         handleArticleVisible(article);
       } else {
         const cached = readMemoryCache(tweetId, currentSource);
-        if (cached) mountCacheHit(tweetId, article, target, cached);
-        else admitOrPark(tweetId, { article, textEl: target, source: currentSource });
+        if (cached) mountCacheHit(tweetId, article, textEl, cached);
+        else admitOrPark(tweetId, target, fromStandby);
       }
     }
   }
@@ -516,35 +495,53 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     startSingleLookup(persistentCache, tweetId, textEl, source);
   }
 
+  async function readAndCommitLookups(
+    cache: TranslationCacheStore,
+    chunk: CacheLookup[],
+    generation: number,
+    fromStandby = false,
+  ): Promise<void> {
+    const active: CacheLookup[] = [];
+    for (const lookup of chunk) {
+      const { tweetId, targets } = lookup;
+      if (!fromStandby) {
+        if (queuedScanLookups.get(tweetId) !== lookup) continue;
+        queuedScanLookups.delete(tweetId);
+      }
+      for (const textEl of targets) {
+        if (!textEl.isConnected) targets.delete(textEl);
+      }
+      if (targets.size === 0) continue;
+      pendingCacheLookups.set(tweetId, lookup);
+      active.push(lookup);
+    }
+    if (active.length === 0) return;
+
+    const requests = active.map(({ tweetId, source }) => ({ tweetId, source }));
+    let hits: Map<string, TranslationCacheEntry> | undefined;
+    try {
+      hits = await cache.getMany(requests);
+    } catch (err) {
+      warnCacheFailure(requests[0].tweetId, 'get', err, requests.length);
+    }
+    if (!isCurrentRun(generation)) return;
+    if (fromStandby) syncQueueCapacity();
+    for (const lookup of active) {
+      commitLookup(lookup, hits?.get(lookup.tweetId) ?? null, generation, fromStandby);
+    }
+  }
+
   async function commitScan(cache: TranslationCacheStore, lookups: CacheLookup[], generation: number): Promise<void> {
     let offset = 0;
     while (offset < lookups.length && isCurrentRun(generation)) {
       const chunk = lookups.slice(offset, offset + maxPendingCacheLookups);
       offset += chunk.length;
-      for (const lookup of chunk) {
-        const { tweetId } = lookup;
-        queuedScanLookups.delete(tweetId);
-        pendingCacheLookups.set(tweetId, lookup);
-      }
-
-      const requests = chunk.map(({ tweetId, source }) => ({ tweetId, source }));
-      let hits: Map<string, TranslationCacheEntry> | undefined;
-      try {
-        hits = await cache.getMany(requests);
-      } catch (err) {
-        warnCacheFailure(requests[0].tweetId, 'get', err, requests.length);
-      }
-      if (!isCurrentRun(generation)) return;
-      for (const lookup of chunk) {
-        commitLookup(lookup, hits?.get(lookup.tweetId) ?? null, generation);
-      }
+      await readAndCommitLookups(cache, chunk, generation);
       if (isCurrentRun(generation)) checkBatchUnlock();
     }
   }
 
-  function scheduleScanCommit(cache: TranslationCacheStore, lookups: CacheLookup[]): void {
-    const generation = queue.currentGeneration;
-    const run = () => commitScan(cache, lookups, generation);
+  function scheduleScanCommit(run: () => Promise<void>, onError: (err: unknown) => void): void {
     const commit = scanCommitPending ? scanCommitTail.then(run) : run();
     scanCommitPending = true;
     const finish = (): void => {
@@ -552,9 +549,68 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     };
     const tail = commit.then(finish, (err: unknown) => {
       finish();
-      warnCacheFailure(lookups[0].tweetId, 'get', err, lookups.length);
+      onError(err);
     });
     scanCommitTail = tail;
+  }
+
+  function prepareStandbyLookup(item: StandbyItem, cache: TranslationCacheStore | null): CacheLookup | undefined {
+    const { tweetId, targets } = item;
+    let lookup: CacheLookup | undefined;
+    for (const { textEl } of targets) {
+      const target = getLiveLookupTarget(tweetId, textEl);
+      if (!target) continue;
+      const { article, source } = target;
+      const cached = readMemoryCache(tweetId, source);
+      if (cached) {
+        mountCacheHit(tweetId, article, textEl, cached);
+      } else if (!pendingTargets.get(tweetId)?.has(textEl)) {
+        if (!cache || pendingTargets.has(tweetId)) admitOrPark(tweetId, target, true);
+        else if (lookup) lookup.targets.add(textEl);
+        else lookup = { tweetId, source, targets: new Set([textEl]), fromScan: true };
+      }
+    }
+    if (lookup) {
+      // This older standby slot takes precedence over reads scheduled for a newer duplicate.
+      for (const textEl of pendingCacheLookups.get(tweetId)?.targets ?? []) lookup.targets.add(textEl);
+      for (const textEl of queuedScanLookups.get(tweetId)?.targets ?? []) lookup.targets.add(textEl);
+      queuedScanLookups.delete(tweetId);
+    }
+    return lookup;
+  }
+
+  async function refillStandby(cache: TranslationCacheStore | null, generation: number): Promise<void> {
+    try {
+      while (isCurrentRun(generation) && !scheduler.isCurrentBatchFull()) {
+        const { currentBatchLimit, currentBatchUsed } = scheduler.getSnapshot();
+        const items = scheduler.takeStandby(Math.min(currentBatchLimit - currentBatchUsed, maxPendingCacheLookups));
+        if (items.length === 0) break;
+        const lookups: CacheLookup[] = [];
+        for (const item of items) {
+          const lookup = prepareStandbyLookup(item, cache);
+          if (lookup) lookups.push(lookup);
+        }
+        if (cache && lookups.length > 0) await readAndCommitLookups(cache, lookups, generation, true);
+      }
+    } finally {
+      if (isCurrentRun(generation)) {
+        standbyRefreshPending = false;
+        scheduler.snapshotSuppressedIntersecting();
+      }
+    }
+  }
+
+  function wakeStandby(): void {
+    syncQueueCapacity();
+    standbyRefreshPending = true;
+    const generation = queue.currentGeneration;
+    const run = () => refillStandby(persistentCache, generation);
+    const reportFailure = (err: unknown): void => {
+      const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
+      warnFn('[x-auto-translate] standby refresh failed', { errorName });
+    };
+    if (persistentCache) scheduleScanCommit(run, reportFailure);
+    else void run().catch(reportFailure);
   }
 
   function scanArticles(): void {
@@ -600,7 +656,12 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         }
       }
     }
-    if (persistentCache && newLookups.length > 0) scheduleScanCommit(persistentCache, newLookups);
+    if (persistentCache && newLookups.length > 0) {
+      const cache = persistentCache;
+      const generation = queue.currentGeneration;
+      scheduleScanCommit(() => commitScan(cache, newLookups, generation),
+        (err) => warnCacheFailure(newLookups[0].tweetId, 'get', err, newLookups.length));
+    }
     checkBatchUnlock();
   }
 
@@ -631,13 +692,16 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       (entries) => {
         routeObserver?.checkNow();
         if (!isEnabled || isSkippedPage() || observerGeneration !== queue.currentGeneration) return;
-        if (scheduler.handleIntersectionChanges(entries, tryAdmitStandby).openedNewBatch) syncQueueCapacity();
-        for (const entry of entries) {
-          if (!entry.isIntersecting || scheduler.isStandbyArticle(entry.target)) continue;
-          const tweetId = extractTweetId(entry.target);
-          if (tweetId === null) continue;
-          scheduler.syncMemberArticle(tweetId, entry.target);
-          if (!pendingTargets.has(tweetId) && !getCacheLookup(tweetId)) handleArticleVisible(entry.target);
+        const changes = entries.map(({ target, isIntersecting }) => ({
+          target,
+          isIntersecting,
+          tweetId: isIntersecting ? extractTweetId(target) : null,
+        }));
+        if (scheduler.handleIntersectionChanges(changes).openedNewBatch) wakeStandby();
+        for (const { target, tweetId } of changes) {
+          if (tweetId === null || scheduler.isStandbyArticle(target, tweetId)) continue;
+          scheduler.syncMemberArticle(tweetId, target);
+          if (!pendingTargets.has(tweetId) && !getCacheLookup(tweetId)) handleArticleVisible(target);
         }
       },
       { rootMargin: '120px 0px' },
@@ -673,6 +737,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     scheduler.reset(readScrollY());
     scanCommitTail = Promise.resolve();
     scanCommitPending = false;
+    standbyRefreshPending = false;
     syncQueueCapacity();
   }
 
@@ -697,7 +762,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   function onScroll(): void {
     routeObserver?.checkNow();
     if (!isEnabled || isSkippedPage()) return;
-    if (scheduler.handleScroll(readScrollY(), tryAdmitStandby).openedNewBatch) syncQueueCapacity();
+    if (scheduler.handleScroll(readScrollY()).openedNewBatch) wakeStandby();
   }
 
   function start(): void {
@@ -755,9 +820,28 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
   }
 
+  async function readInitialEnabled(): Promise<boolean> {
+    try {
+      return await readEnabledFn();
+    } catch (err) {
+      const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
+      warnFn('[x-auto-translate] enabled setting read failed', { errorName });
+      return false;
+    }
+  }
+
   async function bootstrap(): Promise<void> {
-    let hasEnabledUpdate = false;
+    let latestEnabledUpdate: boolean | undefined;
     let hasBatchSizeUpdate = false;
+    let batchSizeReady = false;
+    let enablePending = false;
+
+    function startFromStorageUpdate(): void {
+      if (enablePending && (hasBatchSizeUpdate || batchSizeReady)) {
+        enablePending = false;
+        start();
+      }
+    }
 
     addStorageChangeListener((changes, areaName) => {
       if (areaName !== 'local') {
@@ -768,26 +852,23 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         hasBatchSizeUpdate = true;
         applyBatchSize(batchSize);
       }
-      const enabledChange = changes[STORAGE_KEYS.ENABLED];
-      if (!enabledChange || typeof enabledChange.newValue !== 'boolean') {
-        return;
+      const enabled = changes[STORAGE_KEYS.ENABLED]?.newValue;
+      if (typeof enabled === 'boolean') {
+        latestEnabledUpdate = enabled;
+        enablePending = enabled;
       }
-      hasEnabledUpdate = true;
-      if (enabledChange.newValue) {
-        start();
-      } else {
-        stop();
-      }
+      if (enabled === false) stop();
+      else startFromStorageUpdate();
     });
 
-    const enabledPromise = readEnabledFn();
+    const enabledPromise = readInitialEnabled();
     const batchSizePromise = readInitialBatchSize().then((initialBatchSize) => {
       if (!hasBatchSizeUpdate) applyBatchSize(initialBatchSize);
-      return initialBatchSize;
+      batchSizeReady = true;
+      startFromStorageUpdate();
     });
-    const [initialEnabled, initialBatchSize] = await Promise.all([enabledPromise, batchSizePromise]);
-    if (!hasBatchSizeUpdate) applyBatchSize(initialBatchSize);
-    if (!hasEnabledUpdate && initialEnabled) {
+    const [initialEnabled] = await Promise.all([enabledPromise, batchSizePromise]);
+    if (latestEnabledUpdate === undefined && initialEnabled) {
       start();
     }
   }

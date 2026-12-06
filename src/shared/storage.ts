@@ -5,6 +5,7 @@ export const STORAGE_KEYS = {
 
 export const DEFAULT_ENABLED = true;
 export const DEFAULT_BATCH_SIZE = 20;
+export const DEFAULT_STORAGE_READ_TIMEOUT_MS = 3_000;
 
 export interface StorageAreaLike {
   get(keys: string | string[]): Promise<Record<string, unknown>>;
@@ -35,8 +36,31 @@ function getDefaultStorageArea(): StorageAreaLike {
   return chrome.storage.local;
 }
 
-export async function readEnabled(area: StorageAreaLike = getDefaultStorageArea()): Promise<boolean> {
-  const stored = await area.get(STORAGE_KEYS.ENABLED);
+export async function readStorage(
+  area: StorageAreaLike,
+  keys: string | string[],
+  timeoutMs = DEFAULT_STORAGE_READ_TIMEOUT_MS,
+): Promise<Record<string, unknown>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error('Settings storage read timed out');
+        error.name = 'TimeoutError';
+        reject(error);
+      }, timeoutMs);
+    });
+    return await Promise.race([area.get(keys), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function readEnabled(
+  area: StorageAreaLike = getDefaultStorageArea(),
+  timeoutMs = DEFAULT_STORAGE_READ_TIMEOUT_MS,
+): Promise<boolean> {
+  const stored = await readStorage(area, STORAGE_KEYS.ENABLED, timeoutMs);
   const value = stored[STORAGE_KEYS.ENABLED];
   return typeof value === 'boolean' ? value : DEFAULT_ENABLED;
 }
@@ -56,8 +80,11 @@ export function parseBatchSize(raw: unknown): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 1 && String(parsed) === raw ? parsed : null;
 }
 
-export async function readBatchSize(area: StorageAreaLike = getDefaultStorageArea()): Promise<number> {
-  const stored = await area.get(STORAGE_KEYS.BATCH_SIZE);
+export async function readBatchSize(
+  area: StorageAreaLike = getDefaultStorageArea(),
+  timeoutMs = DEFAULT_STORAGE_READ_TIMEOUT_MS,
+): Promise<number> {
+  const stored = await readStorage(area, STORAGE_KEYS.BATCH_SIZE, timeoutMs);
   const value = stored[STORAGE_KEYS.BATCH_SIZE];
   return typeof value === 'number' && parseBatchSize(value) !== null ? value : DEFAULT_BATCH_SIZE;
 }

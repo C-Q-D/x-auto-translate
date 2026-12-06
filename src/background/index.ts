@@ -12,6 +12,7 @@ import {
   parseBatchSize,
   readBatchSize,
   readEnabled,
+  readStorage,
   writeBatchSize,
   writeEnabled,
 } from '../shared/storage.ts';
@@ -48,17 +49,27 @@ export interface BackgroundDeps {
   warn?: (message: string, context: Record<string, unknown>) => void;
 }
 
+const storageWriteTails = new WeakMap<StorageAreaLike, Promise<void>>();
+
+function runStorageWriteInOrder(area: StorageAreaLike, write: () => Promise<void>): Promise<void> {
+  const result = (storageWriteTails.get(area) ?? Promise.resolve()).then(write);
+  storageWriteTails.set(area, result.then(() => undefined, () => undefined));
+  return result;
+}
+
 export async function initializeDefaultState(storageArea: StorageAreaLike = chrome.storage.local): Promise<void> {
-  const existing = await storageArea.get([STORAGE_KEYS.ENABLED, STORAGE_KEYS.BATCH_SIZE]);
-  const defaults: Record<string, unknown> = {};
-  if (typeof existing[STORAGE_KEYS.ENABLED] !== 'boolean') {
-    defaults[STORAGE_KEYS.ENABLED] = DEFAULT_ENABLED;
-  }
-  const batchSize = existing[STORAGE_KEYS.BATCH_SIZE];
-  if (typeof batchSize !== 'number' || parseBatchSize(batchSize) === null) {
-    defaults[STORAGE_KEYS.BATCH_SIZE] = DEFAULT_BATCH_SIZE;
-  }
-  if (Object.keys(defaults).length > 0) await storageArea.set(defaults);
+  return runStorageWriteInOrder(storageArea, async () => {
+    const existing = await readStorage(storageArea, [STORAGE_KEYS.ENABLED, STORAGE_KEYS.BATCH_SIZE]);
+    const defaults: Record<string, unknown> = {};
+    if (typeof existing[STORAGE_KEYS.ENABLED] !== 'boolean') {
+      defaults[STORAGE_KEYS.ENABLED] = DEFAULT_ENABLED;
+    }
+    const batchSize = existing[STORAGE_KEYS.BATCH_SIZE];
+    if (typeof batchSize !== 'number' || parseBatchSize(batchSize) === null) {
+      defaults[STORAGE_KEYS.BATCH_SIZE] = DEFAULT_BATCH_SIZE;
+    }
+    if (Object.keys(defaults).length > 0) await storageArea.set(defaults);
+  });
 }
 
 export async function ensureCleanupAlarm(
@@ -70,6 +81,7 @@ export async function ensureCleanupAlarm(
 export async function handleMessage(
   message: unknown,
   storageArea?: StorageAreaLike,
+  warn?: BackgroundDeps['warn'],
 ): Promise<ExtensionResponse> {
   try {
     if (typeof message !== 'object' || message === null || Array.isArray(message)) {
@@ -82,7 +94,8 @@ export async function handleMessage(
     }
     if (message.type === 'SET_ENABLED') {
       const enabled = 'enabled' in message && Boolean(message.enabled);
-      await writeEnabled(enabled, storageArea);
+      const area = storageArea ?? chrome.storage.local;
+      await runStorageWriteInOrder(area, () => writeEnabled(enabled, area));
       return { ok: true, enabled };
     }
     if (message.type === 'GET_BATCH_SIZE') {
@@ -92,12 +105,15 @@ export async function handleMessage(
       const parsed = 'batchSize' in message && typeof message.batchSize === 'number'
         ? parseBatchSize(message.batchSize) : null;
       if (parsed === null) return { ok: false, error: 'INVALID_BATCH_SIZE' };
-      await writeBatchSize(parsed, storageArea);
+      const area = storageArea ?? chrome.storage.local;
+      await runStorageWriteInOrder(area, () => writeBatchSize(parsed, area));
       return { ok: true, batchSize: parsed };
     }
     return { ok: false, error: 'Unknown message type' };
   } catch (err) {
-    return { ok: false, error: err instanceof Error && err.name ? err.name : 'UnknownError' };
+    const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
+    warn?.('[x-auto-translate] background operation failed', { operation: 'handle_message', errorName });
+    return { ok: false, error: errorName };
   }
 }
 
@@ -129,7 +145,7 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
     if (alarm.name === CACHE_CLEANUP_ALARM_NAME) cleanCache();
   });
   runtime?.onMessage.addListener((message: ExtensionMessage, _sender: unknown, sendResponse: (response: ExtensionResponse) => void) => {
-    void handleMessage(message, deps.storageArea).then(sendResponse);
+    void handleMessage(message, deps.storageArea, warn).then(sendResponse);
     return true;
   });
 }

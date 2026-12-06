@@ -1067,10 +1067,13 @@ test('pending lookup deduplicates a tweet across attached nodes and does not ren
   const post = loadPost();
   const copy = post.article.cloneNode(true) as Element;
   const detached = post.article.cloneNode(true) as Element;
-  post.doc.body.append(copy, detached);
+  post.article.remove();
   const { controller, calls } = startController(post, store, now);
 
+  post.doc.body.append(post.article);
   controller.handleArticleVisible(post.article);
+  assert.deepEqual(reads.map(({ tweetId }) => tweetId), [post.tweetId]);
+  post.doc.body.append(copy, detached);
   controller.handleArticleVisible(copy);
   controller.handleArticleVisible(detached);
   detached.remove();
