@@ -6,7 +6,7 @@ export interface FeedCandidate {
   isTruncated: boolean;
 }
 
-export const PLAIN_SOURCE_TOKEN = /https?:\/\/\S+|(?:(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])|(?<![\p{L}\p{M}\p{N}_@＠#＃+\-]))[@＠#＃][\p{L}\p{M}\p{N}_]+/giu;
+export const PLAIN_SOURCE_TOKEN = /https?:\/\/\S+|(?<![\p{L}\p{M}\p{N}_@＠#＃+\-])[@＠#＃][\p{L}\p{M}\p{N}_]+/giu;
 const HAN_REGEX = /\p{Script=Han}/gu;
 const KANA_REGEX = /[\p{Script=Hiragana}\p{Script=Katakana}]/gu;
 const HIRAGANA_REGEX = /\p{Script=Hiragana}/gu;

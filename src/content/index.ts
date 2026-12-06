@@ -421,7 +421,6 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         return;
       }
       let translatedEntry: TranslationCacheEntry | undefined;
-      let targetSnapshot: HTMLElement[] | undefined;
       if (result.ok) {
         const nowMs = nowFn();
         const { provider, translated } = result.data;
@@ -435,31 +434,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         translatedEntry = record;
         if (provider !== 'chrome-offline' || isSourceCurrent()) {
           translatedEntry = setMemoryCache(record);
-          const cache = persistentCache;
-          void cache?.set(entry).then(async (outcome) => {
-            if ((outcome !== 'skipped_full_priority' && outcome !== 'skipped_llm_priority') || !isCurrentRun(runGeneration)) return;
-            const preferred = await cache.get(tweetId, source).catch((err) => {
-              warnCacheFailure(tweetId, 'get', err);
-              return null;
-            });
-            if (!preferred || !isCurrentRun(runGeneration) || !canUseCachedEntry(preferred, source)) return;
-            const previous = translatedEntry;
-            const upgraded = setMemoryCache(preferred);
-            translatedEntry = upgraded;
-            const renderedTargets = targetSnapshot;
-            if (!renderedTargets || previous === upgraded) return;
-            scheduleFrame(() => {
-              if (!isCurrentRun(runGeneration)) return;
-              for (const targetEl of renderedTargets) {
-                if (!matchesTweetSource(tweetId, targetEl, source) || targetEl.style.display !== 'none' ||
-                    mountedCacheMeta.get(targetEl) !== previous) continue;
-                const sibling = targetEl.nextElementSibling;
-                if (sibling?.getAttribute('data-xat-root') === tweetId && sibling.getAttribute('data-xat-state') === 'translated') {
-                  mountCacheEntry(targetEl, upgraded);
-                }
-              }
-            });
-          }).catch((err) => warnCacheFailure(tweetId, 'set', err));
+          void persistentCache?.set(entry).catch((err) => warnCacheFailure(tweetId, 'set', err));
         }
       } else if (result.error.code !== 'CANCELLED') {
         const context: Record<string, unknown> = { tweetId, code: result.error.code };
@@ -474,8 +449,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         const expandedArticles = new Set<Element>();
         try {
           if (!isCurrentRun(runGeneration)) return;
-          targetSnapshot = [...targets];
-          for (const targetEl of targetSnapshot) {
+          for (const targetEl of targets) {
             if (!matchesTweetSource(tweetId, targetEl, source)) {
               clearTargetLoading(tweetId, targetEl);
               if (source.sourceTruncated) {

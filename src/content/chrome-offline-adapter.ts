@@ -225,15 +225,14 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
   let stopGeneration = 0;
   const instances = new Map<string, ChromeTranslator>();
   const creatingPromises = new Map<string, Promise<ChromeTranslator>>();
+  const downloadFailedLangs = new Set<string>();
   const prewarmedLangs = new Set<string>();
   const prewarmFailures = new Map<string, 'error' | 'unavailable'>();
-  const translateAvailabilityProbes = new Map<string, Promise<ChromeTranslatorAvailability>>();
   const availabilityRequests = new Map<string, symbol>();
   const snapshots = new Map<string, OfflinePackSnapshot>();
   const listeners = new Set<(snapshot: OfflinePackSnapshot) => void>();
   let detectorInstance: ChromeLanguageDetector | null = null;
   let detectorPromise: Promise<ChromeLanguageDetector | null> | null = null;
-  let detectorAvailabilityProbe: Promise<ChromeTranslatorAvailability> | null = null;
 
   function publish(sourceLanguage: string, state: OfflinePackState, progress: number | null = null): OfflinePackSnapshot {
     const snapshot = { sourceLanguage, state, progress };
@@ -254,6 +253,7 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
 
   function startCreate(lang: string, ctor: ChromeTranslatorConstructor): Promise<ChromeTranslator> {
     const gen = stopGeneration;
+    downloadFailedLangs.delete(lang);
     prewarmFailures.delete(lang);
     let promise: Promise<ChromeTranslator> | undefined;
     let creation: Promise<ChromeTranslator>;
@@ -279,6 +279,7 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
         return instance;
       }
       creatingPromises.delete(lang);
+      downloadFailedLangs.delete(lang);
       prewarmedLangs.delete(lang);
       const previous = instances.get(lang);
       if (previous && previous !== instance) safeDestroy(previous);
@@ -292,6 +293,8 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
         creatingPromises.delete(lang);
         const wasPrewarmed = prewarmedLangs.delete(lang);
         const state = failureState(error);
+        if (state === 'error') downloadFailedLangs.add(lang);
+        else downloadFailedLangs.delete(lang);
         if (wasPrewarmed && state !== 'downloadable' && errorName(error) !== 'AbortError') prewarmFailures.set(lang, state);
         publish(lang, state);
       }
@@ -349,33 +352,9 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
     if (gen !== stopGeneration || !isLatest || latest !== previous) {
       return latest ?? { sourceLanguage: lang, state: 'checking', progress: null };
     }
-    if (previous?.state === 'error' && state === 'downloadable') {
-      return previous;
-    }
+    if (previous?.state === 'error' && state === 'downloadable' && downloadFailedLangs.has(lang)) return previous;
+    if (state !== 'error') downloadFailedLangs.delete(lang);
     return publish(lang, state, state === 'available' ? 100 : null);
-  }
-
-  function probeTranslatorAvailability(lang: string, ctor: ChromeTranslatorConstructor): Promise<ChromeTranslatorAvailability> {
-    const pending = translateAvailabilityProbes.get(lang);
-    if (pending) return pending;
-    const probe = Promise.resolve().then(() =>
-      ctor.availability({ sourceLanguage: lang, targetLanguage: OFFLINE_TARGET_LANGUAGE }),
-    ).finally(() => {
-      if (translateAvailabilityProbes.get(lang) === probe) translateAvailabilityProbes.delete(lang);
-    });
-    translateAvailabilityProbes.set(lang, probe);
-    void probe.catch(() => {});
-    return probe;
-  }
-
-  function probeDetectorAvailability(ctor: ChromeLanguageDetectorConstructor): Promise<ChromeTranslatorAvailability> {
-    if (detectorAvailabilityProbe) return detectorAvailabilityProbe;
-    const probe = Promise.resolve().then(() => ctor.availability?.() ?? 'unavailable').finally(() => {
-      if (detectorAvailabilityProbe === probe) detectorAvailabilityProbe = null;
-    });
-    detectorAvailabilityProbe = probe;
-    void probe.catch(() => {});
-    return probe;
   }
 
   function waitForChrome<T>(operation: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -391,7 +370,7 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
     const gen = stopGeneration;
     const pending = Promise.resolve().then(async () => {
       if (gen !== stopGeneration || detectorPromise !== pending) return null;
-      const availability = await waitFor(() => probeDetectorAvailability(ctor), signal, operationTimeout);
+      const availability = await waitFor(() => ctor.availability?.() ?? Promise.resolve('unavailable'), signal, operationTimeout);
       if (availability !== 'available' || gen !== stopGeneration || detectorPromise !== pending) return null;
       return waitForChrome((childSignal) => ctor.create({ signal: childSignal }).then((instance) => {
         if (childSignal.aborted || gen !== stopGeneration || detectorPromise !== pending) {
@@ -439,7 +418,9 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
       if (!ctor) throw new WaitInterrupted('CHROME_OFFLINE_UNAVAILABLE');
       let availability: ChromeTranslatorAvailability;
       try {
-        availability = await waitFor(() => probeTranslatorAvailability(lang, ctor), signal, operationTimeout);
+        availability = await waitFor(
+          () => ctor.availability({ sourceLanguage: lang, targetLanguage: OFFLINE_TARGET_LANGUAGE }), signal, operationTimeout,
+        );
       } catch (error) {
         throw acquisitionError(error, 'availability');
       }
@@ -546,6 +527,7 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
     safeDestroy(detectorInstance);
     instances.clear();
     creatingPromises.clear();
+    downloadFailedLangs.clear();
     prewarmedLangs.clear();
     prewarmFailures.clear();
     availabilityRequests.clear();

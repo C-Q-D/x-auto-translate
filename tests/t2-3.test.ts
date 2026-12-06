@@ -11,7 +11,7 @@ import {
   DEFAULT_OFFLINE_TRANSLATE_TIMEOUT_MS,
 } from '../src/content/chrome-offline-adapter.ts';
 import type { ChromeOfflineAdapterDeps } from '../src/content/chrome-offline-adapter.ts';
-import { extractAnalyzableText, extractFeedCandidate, isChineseDominant } from '../src/content/extractor.ts';
+import { cleanLanguageText, extractAnalyzableText, extractFeedCandidate, isChineseDominant } from '../src/content/extractor.ts';
 import { extractCanonicalSourceText, extractPlainComparableText, extractSourceDomSegments } from '../src/content/format-guard.ts';
 import { createFreeTierTranslator } from '../src/content/free-tier-translator.ts';
 import type { FreeTierTranslateRequest } from '../src/content/free-tier-translator.ts';
@@ -422,13 +422,13 @@ test('plain tags and URLs keep their spelling and entity offsets while email sta
   expectError(await adapter.translate(post, signal()), 'CHROME_OFFLINE_UNAVAILABLE', 'en');
 });
 
-test('language analysis separates DOM boundaries and strips East Asian tags without cutting emails', async () => {
+test('language analysis separates DOM boundaries and keeps embedded at signs in ordinary text', async () => {
   const post = loadPost();
   for (const [html, analyzable, eligible] of [
     ['<br>#中文话题', '#中文话题', false],
     ['Great<img alt="👍">#人工智能', 'Great #人工智能', true],
     ['好美<a href="/SamplePartner">@SamplePartner</a>', '好美 @SamplePartner', false],
-    ['好美@SamplePartner', '好美@SamplePartner', false],
+    ['好美@SamplePartner', '好美@SamplePartner', true],
     ['Great<br>#人工智能', 'Great #人工智能', true],
     ['Read<a href="https://t.co/Case">omitted</a>today', 'Read today', true],
     ['Read<a href="/SamplePartner">@SamplePartner</a>today', 'Read @SamplePartner today', true],
@@ -448,8 +448,28 @@ test('language analysis separates DOM boundaries and strips East Asian tags with
   });
   const result = await adapter.translate(post, signal());
   assert.ok(result.ok);
-  assert.deepEqual(inputs, ['and', 'with A@B.com foo#bar C#12']);
-  assert.equal(result.data.text, '好美@SamplePartner and #人工智能 with a@b.com foo#bar c#12');
+  assert.deepEqual(inputs, ['好美@SamplePartner and', 'with A@B.com foo#bar C#12']);
+  assert.equal(result.data.text, '好美@samplepartner and #人工智能 with a@b.com foo#bar c#12');
+
+  for (const [text, lang] of [
+    ['公演@東京ドームでした', 'ja'],
+    ['勉強会＠秋葉原で開催', 'ja'],
+    ['詳細は@OpenAIさんに聞いて', 'ja'],
+    ['AI圈@小明怎么看这次更新？', 'zh'],
+    ['営業@Example.com', 'ja'],
+  ] as const) {
+    post.textEl.textContent = text;
+    post.textEl.setAttribute('lang', lang);
+    const analyzable = extractAnalyzableText(post.textEl);
+    assert.equal(analyzable, text);
+    assert.equal(cleanLanguageText(analyzable), text.replace(/\P{Letter}/gu, ''), text);
+    assert.equal(extractFeedCandidate(post.article) !== null, lang === 'ja', text);
+    inputs.length = 0;
+    const ordinary = await adapter.translate({ ...post, lang }, signal());
+    assert.ok(ordinary.ok, text);
+    assert.deepEqual(inputs, [text], text);
+    assert.equal(ordinary.data.text, text.toLowerCase());
+  }
 });
 
 test('whitespace-only lines retain paragraph spacing and preserve indentation on the next line', async () => {
@@ -585,28 +605,39 @@ test('stalled availability is bounded for translator packs, queued posts, and de
   assert.equal(detectorCreates, 0);
 });
 
-test('translation and detector availability probes remain shared until the browser settles them', { timeout: 2000 }, async () => {
+test('translator and detector can probe again after a previous availability query times out', { timeout: 2000 }, async () => {
   const post = loadPost();
-  const stuckTranslator = held<'available'>();
-  let translatorProbes = 0;
-  const offline = buildAdapter({
-    availability: () => ++translatorProbes === 1 ? stuckTranslator.promise : Promise.resolve('available'),
-    create: async () => ({ translate: async (input) => input }),
-  }, { translateTimeoutMs: 10 });
-  for (const tweetId of [post.tweetId, '1000000000000000413', '1000000000000000414']) {
-    const result = await offline.translate({ ...post, tweetId }, signal());
+  for (const stopBeforeRetry of [false, true]) {
+    const stuckTranslator = held<'available'>();
+    let translatorProbes = 0;
+    const offline = buildAdapter({
+      availability: () => ++translatorProbes === 1 ? stuckTranslator.promise : Promise.resolve('available'),
+      create: async () => ({ translate: async () => '重试译文' }),
+    }, { translateTimeoutMs: 10 });
+    const result = await offline.translate(post, signal());
     assert.equal(expectError(result, 'CHROME_OFFLINE_ERROR', 'en').offlineStage, 'availability');
+    assert.equal(translatorProbes, 1);
+    if (stopBeforeRetry) offline.stop();
+    const retried = await offline.translate(post, signal());
+    assert.ok(retried.ok);
+    assert.match(retried.data.text, /重试译文/u);
+    assert.equal(translatorProbes, 2);
+    stuckTranslator.reject(new Error('Old query rejected after the retry succeeded'));
+    await settle();
+    offline.stop();
   }
-  assert.equal(translatorProbes, 1);
-  stuckTranslator.reject(new Error('Browser settled the old probe after callers had timed out'));
-  await settle();
-  assert.ok((await offline.translate(post, signal())).ok);
-  assert.equal(translatorProbes, 2);
 
   const stuckDetector = held<'available'>();
   let detectorProbes = 0;
   let detectorCreates = 0;
-  const detected = buildAdapter(undefined, {
+  const checkedLanguages: string[] = [];
+  const detected = buildAdapter({
+    availability: async ({ sourceLanguage }) => {
+      checkedLanguages.push(sourceLanguage);
+      return 'available';
+    },
+    create: async () => ({ translate: async (input) => input }),
+  }, {
     translateTimeoutMs: 10,
     getLanguageDetectorCtor: () => ({
       availability: () => ++detectorProbes === 1 ? stuckDetector.promise : Promise.resolve('available'),
@@ -616,16 +647,17 @@ test('translation and detector availability probes remain shared until the brows
       },
     }),
   });
-  for (const tweetId of [post.tweetId, '1000000000000000413', '1000000000000000414']) {
-    assert.ok((await detected.translate({ ...post, tweetId, lang: 'und' }, signal())).ok);
-  }
+  assert.ok((await detected.translate({ ...post, lang: 'und' }, signal())).ok);
   assert.equal(detectorProbes, 1);
   assert.equal(detectorCreates, 0);
-  stuckDetector.resolve('available');
-  await settle();
   assert.ok((await detected.translate({ ...post, lang: 'und' }, signal())).ok);
   assert.equal(detectorProbes, 2);
   assert.equal(detectorCreates, 1);
+  assert.deepEqual(checkedLanguages, ['en', 'fr']);
+  stuckDetector.resolve('available');
+  await settle();
+  assert.equal(detectorCreates, 1);
+  detected.stop();
 });
 
 test('detector create and detect abort their own signals on timeout and external cancellation', { timeout: 2000 }, async () => {
@@ -952,13 +984,21 @@ test('a failed prewarm is reported once when availability still says downloadabl
   }
 });
 
-test('failed settings downloads keep their panel error without contaminating the next post', async () => {
+test('only a failed download keeps the panel error when availability reports downloadable', async () => {
   const post = loadPost();
   let availability: 'downloadable' | 'available' = 'downloadable';
+  const firstProbe = held<'downloadable'>();
+  let probes = 0;
   const offline = buildAdapter({
-    availability: async () => availability,
+    availability: () => ++probes === 1 ? firstProbe.promise : Promise.resolve(availability),
     create: async () => { throw new DOMException('Download failed from settings', 'OperationError'); },
-  });
+  }, { translateTimeoutMs: 10 });
+  assert.equal((await offline.getAvailability('en')).state, 'error');
+  assert.equal((await offline.getAvailability('en')).state, 'downloadable');
+  firstProbe.reject(new Error('Old status query rejected after recovery'));
+  await settle();
+  assert.equal(offline.getSnapshot('en')?.state, 'downloadable');
+
   offline.startDownload('en');
   await settle();
   const failure = offline.getSnapshot('en');
@@ -1448,105 +1488,6 @@ test('a compatible full translation beats late truncated offline writes until ex
   assert.equal(await cache.set(folded), 'written');
   assert.equal(await cache.set(full), 'written');
   assert.equal(await cache.set({ ...folded, provider: 'x-native' }), 'written');
-});
-
-test('a preferred persistent translation upgrades a folded retry and the hot cache', async (t) => {
-  for (const scenario of [
-    { tier: 'free', outcome: 'skipped_full_priority', display: 'after first frame' },
-    { tier: 'llm', outcome: 'skipped_llm_priority', display: 'before first frame' },
-    { tier: 'free', outcome: 'skipped_full_priority', display: 'original selected' },
-  ] as const) {
-    await t.test(scenario.outcome + ', ' + scenario.display, async () => {
-      const post = loadPost('folded-show-more-button.html');
-      post.textEl.textContent = 'A compatible visible prefix of the post';
-      const fullText = post.textEl.textContent + ' with its full statement.';
-      const fullSource = buildSourceFingerprint(fullText, fullText, false);
-      const { cache } = makeCache();
-      const allowPreferredRead = held<void>();
-      const outcomes: Array<Awaited<ReturnType<typeof cache.set>>> = [];
-      let preferredReads = 0;
-      const persistentCache: typeof cache = {
-        ...cache,
-        async set(entry) {
-          const outcome = await cache.set(entry);
-          outcomes.push(outcome);
-          return outcome;
-        },
-        async get(tweetId, source) {
-          if (outcomes.length > 0) {
-            preferredReads += 1;
-            await allowPreferredRead.promise;
-          }
-          return cache.get(tweetId, source);
-        },
-      };
-      let activated = false;
-      const offline = buildAdapter({
-        availability: async () => 'downloadable',
-        create: async () => {
-          assert.equal(activated, true);
-          return { translate: async () => '截断译文' };
-        },
-      }, { hasUserActivation: () => activated });
-      const frames: Array<() => void> = [];
-      const { controller } = makeController(post, {
-        persistentCache,
-        scheduleFrame: (frame) => frames.push(frame),
-        freeTierTranslator: createFreeTierTranslator({
-          translateNative: async () => errResult('X_NATIVE_UNAVAILABLE', 'Missing native translation'),
-          offlineAdapter: offline,
-        }),
-      });
-      function flushFrames(): void {
-        for (const frame of frames.splice(0)) frame();
-      }
-      controller.start();
-      flushFrames();
-      controller.handleArticleVisible(post.article);
-      await settle();
-      flushFrames();
-      assert.ok(post.article.querySelector('[data-xat-state="failed"]'));
-      assert.equal(await cache.set({
-        tweetId: post.tweetId, ...fullSource, tier: scenario.tier,
-        provider: scenario.tier === 'llm' ? 'openai' : 'chrome-offline',
-        translated: { tweetId: post.tweetId, text: '优先全文译文', entities: { urls: [], userMentions: [], hashtags: [] } },
-      }), 'written');
-
-      activated = true;
-      find(post.article, 'button[data-xat-retry]').click();
-      activated = false;
-      await settle();
-      assert.deepEqual(outcomes, [scenario.outcome]);
-      assert.equal(preferredReads, 1);
-      if (scenario.display !== 'before first frame') {
-        flushFrames();
-        assert.equal(find(post.article, '[data-xat-body]').textContent, '截断译文');
-        if (scenario.display === 'original selected') find(post.article, '[data-xat-toggle]').click();
-      }
-
-      allowPreferredRead.resolve();
-      await settle();
-      flushFrames();
-      const body = find(post.article, '[data-xat-body]');
-      if (scenario.display === 'original selected') {
-        assert.equal(body.textContent, '截断译文');
-        assert.equal(body.style.display, 'none');
-        assert.notEqual(post.textEl.style.display, 'none');
-      } else {
-        assert.equal(body.textContent, '优先全文译文');
-        assert.equal(post.textEl.style.display, 'none');
-      }
-
-      await cache.delete(post.tweetId);
-      const remount = clonePost(post, post.tweetId);
-      remount.article.querySelector('[data-xat-root]')?.remove();
-      controller.handleArticleVisible(remount.article);
-      flushFrames();
-      assert.equal(find(remount.article, '[data-xat-body]').textContent, '优先全文译文');
-      assert.equal(preferredReads, 1);
-      controller.stop();
-    });
-  }
 });
 
 test('failed offline translation retains the native error code and prefers the offline HTTP status', async () => {
