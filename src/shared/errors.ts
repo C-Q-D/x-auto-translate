@@ -3,12 +3,17 @@ export type ErrorCode =
   | 'X_NATIVE_RATE_LIMITED'
   | 'CANCELLED'
   | 'INVALID_RESPONSE'
-  | 'NETWORK_ERROR';
+  | 'NETWORK_ERROR'
+  | 'CHROME_OFFLINE_UNAVAILABLE'
+  | 'CHROME_OFFLINE_NEEDS_DOWNLOAD'
+  | 'CHROME_OFFLINE_DOWNLOADING'
+  | 'CHROME_OFFLINE_ERROR';
 
 export interface StructuredError {
   code: ErrorCode;
   message: string;
   httpStatus?: number;
+  sourceLanguage?: string;
 }
 
 export interface TranslationEntityUrl {
@@ -39,6 +44,13 @@ export interface TranslatedPost {
   };
 }
 
+export type FreeTierProvider = 'x-native' | 'chrome-offline';
+
+export interface FreeTierTranslation {
+  provider: FreeTierProvider;
+  translated: TranslatedPost;
+}
+
 export type Result<T> =
   | { ok: true; data: T }
   | { ok: false; error: StructuredError };
@@ -51,9 +63,15 @@ export function errResult<T>(
   code: ErrorCode,
   message: string,
   httpStatus?: number,
+  sourceLanguage?: string,
 ): Result<T> {
   return {
     ok: false,
-    error: httpStatus === undefined ? { code, message } : { code, message, httpStatus },
+    error: {
+      code,
+      message,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(sourceLanguage !== undefined ? { sourceLanguage } : {}),
+    },
   };
 }

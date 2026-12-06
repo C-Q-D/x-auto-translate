@@ -1,0 +1,288 @@
+import { SETTINGS_PANEL_CSS } from '../popup/panel-styles.ts';
+import { bindSettingsPanel, buildSettingsPanelElement } from '../popup/panel-ui.ts';
+import type { SettingsPanelDeps, SettingsPanelHandle } from '../popup/panel-ui.ts';
+import type { OfflinePackController } from '../shared/offline-languages.ts';
+import type { SettingsModalController } from './index.ts';
+
+export const SETTINGS_HOST_ID = 'xat-settings-host';
+
+export type SettingsModalWindowLike = {
+  readonly HTMLDialogElement?: { readonly prototype: object };
+  getComputedStyle?: (element: Element) => { readonly backgroundColor?: string };
+  matchMedia?: (query: string) => { readonly matches: boolean };
+};
+
+export interface SettingsModalDeps extends Omit<SettingsPanelDeps, 'mode' | 'offlinePacks'> {
+  doc?: Document;
+  win?: SettingsModalWindowLike | null;
+}
+
+function parseRgbLuminance(color: string): number | null {
+  const match =
+    /rgba?\(\s*(\d+(?:\.\d+)?)\s*[, ]\s*(\d+(?:\.\d+)?)\s*[, ]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d+(?:\.\d+)?%?))?\s*\)/i.exec(
+      color,
+    );
+  if (!match) {
+    return null;
+  }
+  const alphaRaw = match[4];
+  if (alphaRaw !== undefined) {
+    const alpha = alphaRaw.endsWith('%') ? Number(alphaRaw.slice(0, -1)) / 100 : Number(alphaRaw);
+    if (!Number.isFinite(alpha) || alpha <= 0.05) {
+      return null;
+    }
+  }
+  const r = Number(match[1]);
+  const g = Number(match[2]);
+  const b = Number(match[3]);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+    return null;
+  }
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+
+function detectTheme(doc: Document, win: SettingsModalWindowLike | null): 'light' | 'dark' {
+  if (typeof win?.getComputedStyle === 'function') {
+    for (const target of [doc.body, doc.documentElement]) {
+      if (!target) continue;
+      try {
+        const bg = win.getComputedStyle(target).backgroundColor;
+        const luminance = typeof bg === 'string' ? parseRgbLuminance(bg) : null;
+        if (luminance !== null) {
+          return luminance < 0.5 ? 'dark' : 'light';
+        }
+      } catch {
+        // Ignore computed style failures in minimal DOM environments.
+      }
+    }
+  }
+
+  if (typeof win?.matchMedia === 'function') {
+    try {
+      if (win.matchMedia('(prefers-color-scheme: dark)').matches) {
+        return 'dark';
+      }
+    } catch {
+      // Ignore matchMedia failures in minimal DOM environments.
+    }
+  }
+
+  return 'light';
+}
+
+function isDialogOpen(dialog: HTMLDialogElement | null): boolean {
+  if (!dialog) {
+    return false;
+  }
+  return Boolean(dialog.open || dialog.hasAttribute('open'));
+}
+
+function showDialog(dialog: HTMLDialogElement): void {
+  if (typeof dialog.showModal === 'function') {
+    dialog.showModal();
+    return;
+  }
+  dialog.setAttribute('open', '');
+}
+
+function closeDialog(dialog: HTMLDialogElement): void {
+  if (typeof dialog.close === 'function') {
+    dialog.close();
+    return;
+  }
+  dialog.removeAttribute('open');
+}
+
+function resolveWindow(doc: Document, injected?: SettingsModalWindowLike | null): SettingsModalWindowLike | null {
+  if (injected !== undefined) {
+    return injected;
+  }
+  if (doc.defaultView) {
+    return doc.defaultView as unknown as SettingsModalWindowLike;
+  }
+  return typeof window === 'undefined' ? null : (window as unknown as SettingsModalWindowLike);
+}
+
+export function createSettingsModal(
+  offlinePacks: OfflinePackController,
+  deps?: SettingsModalDeps,
+): SettingsModalController {
+  let host: HTMLElement | null = null;
+  let dialog: HTMLDialogElement | null = null;
+  let panelHandle: SettingsPanelHandle | null = null;
+  let backdropClickHandler: ((event: Event) => void) | null = null;
+  let pendingRefresh = false;
+  let disposed = false;
+
+  const getDoc = (): Document => deps?.doc ?? document;
+
+  const close = (): void => {
+    if (!dialog || !isDialogOpen(dialog)) {
+      return;
+    }
+    closeDialog(dialog);
+  };
+
+  const ensureMounted = (doc: Document, win: SettingsModalWindowLike | null): boolean => {
+    if (host && dialog) {
+      if (!host.isConnected) {
+        const mountTarget = doc.documentElement ?? doc.body;
+        mountTarget?.append(host);
+      }
+      return false;
+    }
+
+    const nextHost = doc.createElement('div');
+    nextHost.id = SETTINGS_HOST_ID;
+    nextHost.setAttribute('data-xat-ui', 'true');
+
+    const container: ParentNode =
+      typeof nextHost.attachShadow === 'function' ? nextHost.attachShadow({ mode: 'open' }) : nextHost;
+
+    const style = doc.createElement('style');
+    style.textContent = SETTINGS_PANEL_CSS;
+
+    const nextDialog = doc.createElement('dialog') as HTMLDialogElement;
+    nextDialog.className = 'xat-modal-dialog';
+    nextDialog.setAttribute('closedby', 'any');
+    nextDialog.setAttribute('aria-labelledby', 'xat-panel-title');
+
+    const panel = buildSettingsPanelElement(doc, {
+      mode: 'modal',
+      onClose: close,
+    });
+    nextDialog.append(panel);
+
+    const dialogCtor =
+      win?.HTMLDialogElement ?? (typeof HTMLDialogElement === 'undefined' ? undefined : HTMLDialogElement);
+    const supportsClosedBy = Boolean(dialogCtor && 'closedBy' in dialogCtor.prototype);
+
+    if (!supportsClosedBy) {
+      const onBackdropClick = (event: Event): void => {
+        if (event.target !== nextDialog) {
+          return;
+        }
+        const pointer = event as MouseEvent;
+        if (typeof pointer.clientX !== 'number' || typeof pointer.clientY !== 'number') {
+          return;
+        }
+        if (typeof nextDialog.getBoundingClientRect !== 'function') {
+          return;
+        }
+        const rect = nextDialog.getBoundingClientRect();
+        const isDialogContent =
+          rect.top <= pointer.clientY &&
+          pointer.clientY <= rect.top + rect.height &&
+          rect.left <= pointer.clientX &&
+          pointer.clientX <= rect.left + rect.width;
+        if (isDialogContent) {
+          return;
+        }
+        close();
+      };
+      backdropClickHandler = onBackdropClick;
+      nextDialog.addEventListener('click', onBackdropClick);
+    }
+
+    container.append(style, nextDialog);
+    const mountTarget = doc.documentElement ?? doc.body;
+    if (!mountTarget) {
+      throw new Error('Cannot mount settings modal without a root element');
+    }
+    mountTarget.append(nextHost);
+
+    host = nextHost;
+    dialog = nextDialog;
+
+    void bindSettingsPanel(panel, {
+      mode: 'modal',
+      offlinePacks,
+      sendMessage: deps?.sendMessage,
+      readEnabledFn: deps?.readEnabledFn,
+      writeEnabledFn: deps?.writeEnabledFn,
+      readBatchSizeFn: deps?.readBatchSizeFn,
+      writeBatchSizeFn: deps?.writeBatchSizeFn,
+      scheduleFrame: deps?.scheduleFrame,
+    }).then(
+      (handle) => {
+        if (disposed || dialog !== nextDialog) {
+          handle.dispose();
+          return;
+        }
+        panelHandle = handle;
+        if (pendingRefresh && isDialogOpen(nextDialog)) {
+          pendingRefresh = false;
+          void handle.refresh();
+        }
+      },
+      () => {
+        // Initial storage or DOM read errors are handled internally; ignore teardown rejections.
+      },
+    );
+
+    return true;
+  };
+
+  const open = (): void => {
+    if (disposed) {
+      return;
+    }
+    const doc = getDoc();
+    const win = resolveWindow(doc, deps?.win);
+    const justMounted = ensureMounted(doc, win);
+    if (!dialog) {
+      return;
+    }
+    dialog.setAttribute('data-theme', detectTheme(doc, win));
+    if (!isDialogOpen(dialog)) {
+      showDialog(dialog);
+    }
+    if (!justMounted) {
+      if (panelHandle) {
+        void panelHandle.refresh();
+      } else {
+        pendingRefresh = true;
+      }
+    }
+  };
+
+  const isOpen = (): boolean => !disposed && isDialogOpen(dialog);
+
+  const toggle = (): boolean => {
+    if (disposed) {
+      return false;
+    }
+    if (isOpen()) {
+      close();
+      return false;
+    }
+    open();
+    return isOpen();
+  };
+
+  const dispose = (): void => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    pendingRefresh = false;
+    close();
+    if (dialog && backdropClickHandler) {
+      dialog.removeEventListener('click', backdropClickHandler);
+    }
+    backdropClickHandler = null;
+    panelHandle?.dispose();
+    panelHandle = null;
+    host?.remove();
+    host = null;
+    dialog = null;
+  };
+
+  return {
+    toggle,
+    open,
+    close,
+    isOpen,
+    dispose,
+  };
+}

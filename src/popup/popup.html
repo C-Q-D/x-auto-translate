@@ -9,14 +9,17 @@
   <body>
     <main class="popup">
       <header class="popup-header">
-        <h1 class="popup-title">X Auto Translate</h1>
+        <h1 id="xat-panel-title" class="popup-title">X Auto Translate</h1>
       </header>
       <label class="toggle-row" for="master-toggle">
         <div class="toggle-meta">
           <span class="toggle-label">自动翻译总开关</span>
           <span id="status-text" class="toggle-status" role="status" aria-live="polite">读取中…</span>
         </div>
-        <input id="master-toggle" class="toggle-input" type="checkbox" role="switch" />
+        <span class="switch">
+          <input id="master-toggle" class="toggle-input" type="checkbox" role="switch" />
+          <span class="switch-slider" aria-hidden="true"></span>
+        </span>
       </label>
       <section class="setting-card">
         <label class="setting-label" for="batch-size-input">每批最大翻译条数</label>
@@ -31,6 +34,32 @@
           aria-invalid="false"
         />
         <p id="batch-size-feedback" class="setting-feedback" aria-live="polite">读取中…</p>
+      </section>
+      <section class="setting-section offline-pack-section" aria-labelledby="offline-pack-title">
+        <div class="offline-pack-header">
+          <span id="offline-pack-title" class="setting-label">离线语言包</span>
+          <span id="offline-pack-status" class="status-badge" data-state="checking" role="status" aria-live="polite">检测中…</span>
+        </div>
+        <div class="offline-pack-controls">
+          <label class="sr-only" for="offline-lang-select">选择离线语言包</label>
+          <select id="offline-lang-select" name="offline-language" class="offline-select">
+            <option value="en" selected>英语 (en) → 简中</option>
+            <option value="ja">日语 (ja) → 简中</option>
+            <option value="ko">韩语 (ko) → 简中</option>
+            <option value="fr">法语 (fr) → 简中</option>
+            <option value="de">德语 (de) → 简中</option>
+            <option value="es">西班牙语 (es) → 简中</option>
+            <option value="ru">俄语 (ru) → 简中</option>
+          </select>
+          <button id="offline-download-btn" class="primary-btn" type="button" disabled>检测中</button>
+        </div>
+        <div id="offline-pack-progress-wrap" class="progress-wrap" hidden>
+          <div id="offline-pack-progress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="离线语言包下载进度">
+            <div class="progress-fill"></div>
+          </div>
+          <span id="offline-pack-progress-text" class="progress-text"></span>
+        </div>
+        <p id="offline-pack-feedback" class="setting-feedback" aria-live="polite">列表外语种可在推文旁点「重试」下载</p>
       </section>
     </main>
     <script type="module" src="./index.js"></script>

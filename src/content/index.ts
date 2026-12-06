@@ -7,12 +7,17 @@ import {
   isSourceCompatible,
 } from '../shared/cache.ts';
 import type { SourceFingerprint, TranslationCacheEntry, TranslationCacheStore } from '../shared/cache.ts';
-import type { Result, TranslatedPost } from '../shared/errors.ts';
+import { okResult } from '../shared/errors.ts';
+import type { Result, StructuredError, TranslatedPost } from '../shared/errors.ts';
+import type { ContentCommandMessage, ContentCommandResponse } from '../shared/messages.ts';
+import type { OfflinePackController, OfflinePackSnapshot } from '../shared/offline-languages.ts';
 import { DEFAULT_BATCH_SIZE, STORAGE_KEYS, getDefaultCacheStorageArea, parseBatchSize, readBatchSize, readEnabled } from '../shared/storage.ts';
 import { BatchScheduler } from './batch-scheduler.ts';
 import type { StandbyItem, StandbyTarget } from './batch-scheduler.ts';
-import { extractFeedCandidate, extractTweetId } from './extractor.ts';
+import { extractFeedCandidate, extractTweetId, isTruncatedFoldedArticle } from './extractor.ts';
 import { extractCanonicalSourceText, extractPlainComparableText } from './format-guard.ts';
+import { createFreeTierTranslator } from './free-tier-translator.ts';
+import type { FreeTierTranslator } from './free-tier-translator.ts';
 import { SerialTranslationQueue } from './queue.ts';
 import {
   clearAllLoadingStates,
@@ -24,7 +29,7 @@ import {
 } from './renderer.ts';
 import { createRouteObserver, getDefaultRouteWindow, isSkippedPathname } from './route-observer.ts';
 import type { RouteObserver, RouteWindowLike } from './route-observer.ts';
-import { translateWithXNative } from './x-native-adapter.ts';
+import { createSettingsModal as createDefaultSettingsModal } from './settings-modal.ts';
 
 export const MAX_MEMORY_CACHE_SIZE = 500;
 
@@ -43,6 +48,22 @@ export interface StorageChangeListener {
   (changes: Record<string, { newValue?: unknown }>, areaName: string): void;
 }
 
+export interface SettingsModalController {
+  toggle(): boolean;
+  open(): void;
+  close(): void;
+  isOpen(): boolean;
+  dispose(): void;
+}
+
+type RuntimeMessageListener = (
+  message: unknown,
+  sender: unknown,
+  sendResponse: (response: ContentCommandResponse) => void,
+) => boolean | void;
+
+const TOGGLE_SETTINGS_PANEL: ContentCommandMessage['type'] = 'TOGGLE_SETTINGS_PANEL';
+
 export interface ContentControllerDeps {
   doc?: Document;
   getPathname?: () => string;
@@ -50,6 +71,9 @@ export interface ContentControllerDeps {
   win?: ContentWindowLike;
   scheduleMicrotask?: (callback: () => void) => void;
   translate?: (tweetId: string, signal: AbortSignal) => Promise<Result<TranslatedPost>>;
+  freeTierTranslator?: FreeTierTranslator;
+  createSettingsModal?: (offlinePacks: OfflinePackController) => SettingsModalController;
+  addRuntimeMessageListener?: (listener: RuntimeMessageListener) => void;
   readEnabledFn?: () => Promise<boolean>;
   readBatchSizeFn?: () => Promise<number>;
   initialBatchSize?: number;
@@ -74,6 +98,8 @@ export interface ContentController {
   stop: () => void;
   checkRouteChange: () => boolean;
   handleArticleVisible: (article: Element) => void;
+  toggleSettingsPanel: () => boolean;
+  getOfflinePackController: () => OfflinePackController;
   getState: () => {
     isEnabled: boolean;
     cacheSize: number;
@@ -87,13 +113,39 @@ export interface ContentController {
   };
 }
 
+function wrapLegacyTranslator(translate: NonNullable<ContentControllerDeps['translate']>): FreeTierTranslator {
+  const unsupported = (sourceLanguage: string): OfflinePackSnapshot =>
+    ({ sourceLanguage, state: 'unsupported', progress: null });
+  return {
+    async translate({ tweetId }, signal) {
+      const result = await translate(tweetId, signal);
+      return result.ok ? okResult({ provider: 'x-native', translated: result.data }) : result;
+    },
+    offlinePacks: {
+      getAvailability: async (lang) => unsupported(lang),
+      startDownload: unsupported,
+      getSnapshot: () => null,
+      subscribe: () => () => {},
+    },
+    prewarmOffline: () => {},
+    resolveOfflineSourceLanguageSync: () => null,
+    stop: () => {},
+  };
+}
+
 export function createContentController(deps: ContentControllerDeps = {}): ContentController {
   const doc = deps.doc ?? document;
   const getRouteKey =
     deps.getRouteKey ??
     deps.getPathname ??
     (() => `${window.location.pathname}${window.location.search}`);
-  const translateFn = deps.translate ?? ((tweetId, signal) => translateWithXNative(tweetId, signal));
+  const freeTierTranslator = deps.freeTierTranslator ??
+    (deps.translate ? wrapLegacyTranslator(deps.translate) : createFreeTierTranslator());
+  const addRuntimeMessageListener = deps.addRuntimeMessageListener ?? ((listener: RuntimeMessageListener) => {
+    if (typeof chrome !== 'undefined' && Boolean(chrome.runtime?.onMessage)) {
+      chrome.runtime.onMessage.addListener(listener);
+    }
+  });
   const readEnabledFn = deps.readEnabledFn ?? (() => readEnabled());
   const readBatchSizeFn = deps.readBatchSizeFn ?? (() =>
     typeof chrome !== 'undefined' && Boolean(chrome.storage?.local)
@@ -152,6 +204,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   let scanCommitTail = Promise.resolve();
   let scanCommitPending = false;
   let standbyRefreshPending = false;
+  let settingsModal: SettingsModalController | undefined;
+  let hasRuntimeMessageListener = false;
 
   function readScrollY(): number | undefined {
     const scrollY = deps.win ? deps.win.scrollY : typeof window === 'undefined' ? undefined : window.scrollY;
@@ -264,7 +318,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     });
   }
 
-  function retryTweet(tweetId: string, textEl: HTMLElement): void {
+  function retryTweet(tweetId: string, textEl: HTMLElement, failedError: StructuredError, failedSourceHash: string): void {
     routeObserver?.checkNow();
     if (!isEnabled || isSkippedPage() || !textEl.isConnected || !textEl.parentElement) return;
 
@@ -278,6 +332,13 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (cached) {
       mountCachedTranslation(textEl, cached);
     } else {
+      if (failedError.code === 'CHROME_OFFLINE_NEEDS_DOWNLOAD' || failedError.code === 'CHROME_OFFLINE_DOWNLOADING') {
+        const resolveCurrentLanguage = () => freeTierTranslator.resolveOfflineSourceLanguageSync(textEl, candidate.lang);
+        const sourceLanguage = failedSourceHash === source.sourceHash
+          ? failedError.sourceLanguage ?? resolveCurrentLanguage()
+          : resolveCurrentLanguage() ?? failedError.sourceLanguage;
+        if (sourceLanguage) freeTierTranslator.prewarmOffline(sourceLanguage);
+      }
       if (deps.maxPendingQueue === undefined) {
         const pendingWithRetry = Math.min(Number.MAX_SAFE_INTEGER, queue.pendingCount + 1);
         setQueueCapacity(Math.max(queue.currentMaxPending, pendingWithRetry));
@@ -309,8 +370,16 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     };
 
     void (async () => {
+      let translatedSource = source;
       const result = await queue.enqueue(
-        (signal) => translateFn(tweetId, signal),
+        (signal) => {
+          const activeTextEl = [...targets].find((targetEl) => targetEl.isConnected) ?? textEl;
+          const article = activeTextEl.closest(ARTICLE_SELECTOR);
+          if (article) translatedSource = fingerprintSource(activeTextEl, isTruncatedFoldedArticle(article));
+          return freeTierTranslator.translate({
+            tweetId, textEl: activeTextEl, lang: activeTextEl.getAttribute('lang'),
+          }, signal);
+        },
         {
           shouldRun: () => isEnabled && getRouteKey() === currentRouteKey && pruneAndCheckConnected(tweetId, targets),
           onCancel: clearTargets,
@@ -323,7 +392,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       let translatedEntry: TranslationCacheEntry | undefined;
       if (result.ok) {
         const nowMs = nowFn();
-        const entry = { tweetId, ...source, tier: 'free', provider: 'x-native', translated: result.data } as const;
+        const { provider, translated } = result.data;
+        const entry = { tweetId, ...translatedSource, tier: 'free', provider, translated } as const;
         translatedEntry = setMemoryCache({
           ...entry,
           schemaVersion: CACHE_SCHEMA_VERSION,
@@ -334,6 +404,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       } else {
         const context: Record<string, unknown> = { tweetId, code: result.error.code };
         if (result.error.httpStatus !== undefined) context.httpStatus = result.error.httpStatus;
+        if (result.error.sourceLanguage !== undefined) context.sourceLanguage = result.error.sourceLanguage;
         warnFn('[x-auto-translate] translation failed', context);
       }
 
@@ -347,7 +418,9 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
             if (translatedEntry) {
               mountCacheEntry(targetEl, translatedEntry);
             } else if (!result.ok) {
-              mountErrorState(targetEl, tweetId, result.error, () => retryTweet(tweetId, targetEl));
+              const failedError = result.error;
+              mountErrorState(targetEl, tweetId, failedError, () =>
+                retryTweet(tweetId, targetEl, failedError, translatedSource.sourceHash));
             }
           }
         } finally {
@@ -813,6 +886,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     mutationObserver?.disconnect();
     mutationObserver = null;
     cancelPendingTranslations();
+    freeTierTranslator.stop();
     resetBatches();
     mountedCacheMeta = new WeakMap<HTMLElement, TranslationCacheEntry>();
     restoreAllTranslations(doc);
@@ -838,7 +912,32 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
   }
 
+  function toggleSettingsPanel(): boolean {
+    settingsModal ??= (deps.createSettingsModal ?? ((offlinePacks) => createDefaultSettingsModal(offlinePacks, { doc })))(freeTierTranslator.offlinePacks);
+    return settingsModal?.toggle() ?? false;
+  }
+
+  function handleRuntimeMessage(
+    message: unknown,
+    _sender: unknown,
+    sendResponse: (response: ContentCommandResponse) => void,
+  ): void {
+    if (typeof message !== 'object' || message === null || !('type' in message) || message.type !== TOGGLE_SETTINGS_PANEL) return;
+    try {
+      const open = toggleSettingsPanel();
+      sendResponse(settingsModal ? { ok: true, open } : { ok: false, error: 'SETTINGS_PANEL_UNAVAILABLE' });
+    } catch (error) {
+      const errorName = error instanceof Error && error.name ? error.name : 'UnknownError';
+      warnFn('[x-auto-translate] settings panel toggle failed', { errorName });
+      sendResponse({ ok: false, error: 'SETTINGS_PANEL_TOGGLE_FAILED' });
+    }
+  }
+
   async function bootstrap(): Promise<void> {
+    if (!hasRuntimeMessageListener) {
+      addRuntimeMessageListener(handleRuntimeMessage);
+      hasRuntimeMessageListener = true;
+    }
     let latestEnabledUpdate: boolean | undefined;
     let hasBatchSizeUpdate = false;
     let batchSizeReady = false;
@@ -887,6 +986,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     stop,
     checkRouteChange: () => routeObserver?.checkNow() ?? false,
     handleArticleVisible,
+    toggleSettingsPanel,
+    getOfflinePackController: () => freeTierTranslator.offlinePacks,
     getState: () => {
       const { batchSize, currentBatchLimit, currentBatchUsed, standbyCount } = scheduler.getSnapshot();
       return {

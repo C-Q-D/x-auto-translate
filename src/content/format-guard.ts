@@ -71,7 +71,7 @@ export function sanitizeImageSrc(rawSrc: string): string | null {
   return safe?.external ? safe.href : null;
 }
 
-function safeEncodeURIComponent(value: string): string | null {
+export function safeEncodeURIComponent(value: string): string | null {
   try {
     return encodeURIComponent(value);
   } catch {
@@ -79,7 +79,7 @@ function safeEncodeURIComponent(value: string): string | null {
   }
 }
 
-function decodePathPart(value: string): string {
+export function decodePathPart(value: string): string {
   try {
     return decodeURIComponent(value);
   } catch {
@@ -162,22 +162,80 @@ export function extractPlainComparableText(originalTextEl: HTMLElement): string 
   return readSourceText(originalTextEl, false).replace(/\s+/gu, ' ').replace(/(?:…|\.\.\.)+$/u, '').trim();
 }
 
+export function extractOriginalAnchor(anchor: Element): OriginalAnchor | null {
+  const safe = sanitizeHref(anchor.getAttribute('href') ?? '');
+  if (!safe) return null;
+
+  const { kind, key } = normalizeHrefKey(safe.href, safe.external);
+  const fullLabel = (anchor.textContent ?? '').trim();
+  const visibleLabel = visibleAnchorText(anchor);
+  const label = visibleLabel || fullLabel || safe.href;
+  const matchTokens = kind === 'url'
+    ? [...new Set([safe.href, visibleLabel, fullLabel].filter(Boolean))]
+    : [`${kind === 'mention' ? '@' : '#'}${key.slice(key.indexOf(':') + 1)}`];
+  return { ...safe, kind, label, normalizedKey: key, matchTokens };
+}
+
 export function extractOriginalAnchors(originalTextEl: HTMLElement): OriginalAnchor[] {
   const anchors: OriginalAnchor[] = [];
-  for (const anchor of originalTextEl.querySelectorAll('a[href]')) {
-    const safe = sanitizeHref(anchor.getAttribute('href') ?? '');
-    if (!safe) continue;
-
-    const { kind, key } = normalizeHrefKey(safe.href, safe.external);
-    const fullLabel = (anchor.textContent ?? '').trim();
-    const visibleLabel = visibleAnchorText(anchor);
-    const label = visibleLabel || fullLabel || safe.href;
-    const matchTokens = kind === 'url'
-      ? [...new Set([safe.href, visibleLabel, fullLabel].filter(Boolean))]
-      : [`${kind === 'mention' ? '@' : '#'}${key.slice(key.indexOf(':') + 1)}`];
-    anchors.push({ ...safe, kind, label, normalizedKey: key, matchTokens });
+  for (const element of originalTextEl.querySelectorAll('a[href]')) {
+    const anchor = extractOriginalAnchor(element);
+    if (anchor) anchors.push(anchor);
   }
   return anchors;
+}
+
+export type SourceDomSegment =
+  | { type: 'text'; text: string }
+  | { type: 'newline'; text: string }
+  | { type: 'anchor'; anchor: OriginalAnchor };
+
+export function extractSourceDomSegments(originalTextEl: HTMLElement): SourceDomSegment[] {
+  const segments: SourceDomSegment[] = [];
+
+  function appendText(type: 'text' | 'newline', text: string): void {
+    if (!text) return;
+    const last = segments.at(-1);
+    if (last?.type === type) last.text += text;
+    else segments.push({ type, text });
+  }
+
+  function appendLines(text: string): void {
+    for (const part of text.replace(/\r\n?/g, '\n').split(/(\n+)/)) {
+      appendText(part.startsWith('\n') ? 'newline' : 'text', part);
+    }
+  }
+
+  function visit(node: Node): void {
+    if (node.nodeType === 3) {
+      appendLines(node.nodeValue ?? '');
+      return;
+    }
+    if (node.nodeType !== 1) return;
+
+    const element = node as Element;
+    if (element.localName === 'br') {
+      appendText('newline', '\n');
+      return;
+    }
+    if (element.localName === 'img') {
+      const alt = element.getAttribute('alt') ?? '';
+      if (alt.trim() && sanitizeImageSrc(element.getAttribute('src') ?? '')) appendText('text', alt);
+      return;
+    }
+    if (element.localName === 'a' && element.hasAttribute('href')) {
+      if (element.getAttribute('aria-hidden') === 'true') return;
+      const anchor = extractOriginalAnchor(element);
+      const visibleLabel = visibleAnchorText(element);
+      if (anchor) segments.push({ type: 'anchor', anchor: { ...anchor, label: visibleLabel || anchor.href } });
+      else appendLines(visibleLabel);
+      return;
+    }
+    for (const child of element.childNodes) visit(child);
+  }
+
+  visit(originalTextEl);
+  return segments;
 }
 
 function normalizeEmoji(alt: string): string {

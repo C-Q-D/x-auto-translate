@@ -8,3 +8,6 @@ export type ExtensionResponse =
   | { ok: true; enabled: boolean }
   | { ok: true; batchSize: number }
   | { ok: false; error: string };
+
+export type ContentCommandMessage = { type: 'TOGGLE_SETTINGS_PANEL' };
+export type ContentCommandResponse = { ok: true; open: boolean } | { ok: false; error: string };

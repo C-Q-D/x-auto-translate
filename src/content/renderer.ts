@@ -8,6 +8,10 @@ const ERROR_MESSAGES: Record<StructuredError['code'], string> = {
   X_NATIVE_UNAVAILABLE: '暂无法获取 X 原生翻译',
   NETWORK_ERROR: '网络异常，翻译失败',
   INVALID_RESPONSE: '翻译结果异常',
+  CHROME_OFFLINE_UNAVAILABLE: '离线翻译暂不可用',
+  CHROME_OFFLINE_NEEDS_DOWNLOAD: '离线语言包未下载，点重试下载',
+  CHROME_OFFLINE_DOWNLOADING: '离线语言包下载中，请稍后重试',
+  CHROME_OFFLINE_ERROR: '离线翻译失败',
   CANCELLED: '',
 };
 

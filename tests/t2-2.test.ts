@@ -1234,7 +1234,7 @@ function createPopupDom() {
   return { doc, toggle, status, batchInput, batchFeedback, emitInput, emitCompositionEnd, emitToggle, emitBlur };
 }
 
-test('popup DOM contains only master toggle and batch size without forbidden controls or external URLs', async () => {
+test('popup DOM contains only master toggle, batch size and offline language packs without forbidden controls or external URLs', async () => {
   assert.equal(typeof globalThis.document, 'undefined');
   assert.equal(typeof (globalThis as { chrome?: unknown }).chrome, 'undefined');
   const { initPopup } = await loadPopupModule();
@@ -1243,10 +1243,12 @@ test('popup DOM contains only master toggle and batch size without forbidden con
   const { doc, toggle, status, batchInput, batchFeedback } = createPopupDom();
   const main = doc.querySelector('main.popup');
   assert.ok(main);
-  assert.equal(main.children.length, 3);
+  assert.equal(main.children.length, 4);
   assert.equal(main.children[0].tagName, 'HEADER');
   assert.equal(main.children[1].className, 'toggle-row');
   assert.equal(main.children[2].className, 'setting-card');
+  assert.equal(main.children[3].tagName, 'SECTION');
+  assert.equal(main.children[3].classList.contains('offline-pack-section'), true);
 
   const inputs = [...doc.querySelectorAll('input')];
   assert.deepEqual(inputs.map((el) => el.id), ['master-toggle', 'batch-size-input']);
@@ -1262,7 +1264,14 @@ test('popup DOM contains only master toggle and batch size without forbidden con
   assert.equal(batchInput.getAttribute('aria-invalid'), 'false');
   assert.equal(batchFeedback.getAttribute('aria-live'), 'polite');
 
-  assert.equal(doc.querySelectorAll('button, select, textarea, a[href]').length, 0);
+  const selects = [...doc.querySelectorAll('select')];
+  assert.deepEqual(selects.map((el) => el.id), ['offline-lang-select']);
+  const options = [...selects[0].querySelectorAll('option')];
+  assert.deepEqual(options.map((el) => el.getAttribute('value')), ['en', 'ja', 'ko', 'fr', 'de', 'es', 'ru']);
+  assert.equal(options[0].hasAttribute('selected'), true);
+  const buttons = [...doc.querySelectorAll('button')];
+  assert.deepEqual(buttons.map((el) => el.id), ['offline-download-btn']);
+  assert.equal(doc.querySelectorAll('textarea, a[href]').length, 0);
   for (const content of [popupHtml, popupCss, popupSource]) {
     assert.equal(/https?:\/\//i.test(content), false);
   }

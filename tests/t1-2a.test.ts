@@ -35,7 +35,7 @@ test('manifest.json enforces MV3 minimal permissions and valid popup/build targe
     permissions: string[];
     host_permissions: string[];
     icons?: Record<string, string>;
-    action?: { default_popup?: string };
+    action?: { default_popup?: string; default_title?: string };
   };
 
   assert.equal(manifest.manifest_version, 3);
@@ -46,7 +46,8 @@ test('manifest.json enforces MV3 minimal permissions and valid popup/build targe
     'https://api.x.com/*',
   ]);
   assert.equal(manifest.icons, undefined);
-  assert.equal(manifest.action?.default_popup, 'popup/popup.html');
+  assert.equal(manifest.action?.default_popup, undefined);
+  assert.equal(manifest.action?.default_title, 'X Auto Translate');
 
   // Verify dist build artifacts exist when build has run
   if (existsSync(resolve(rootDir, 'dist'))) {

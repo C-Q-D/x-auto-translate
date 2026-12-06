@@ -4,7 +4,7 @@ import {
   createPersistentTranslationCache,
 } from '../shared/cache.ts';
 import type { TranslationCacheStore } from '../shared/cache.ts';
-import type { ExtensionMessage, ExtensionResponse } from '../shared/messages.ts';
+import type { ContentCommandMessage, ExtensionMessage, ExtensionResponse } from '../shared/messages.ts';
 import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_ENABLED,
@@ -30,11 +30,41 @@ export interface AlarmsApiLike {
   };
 }
 
+interface ActionTab {
+  id?: number;
+  url?: string;
+}
+
+interface WindowLike {
+  id?: number;
+  state?: string;
+  tabs?: ActionTab[];
+  left?: number;
+  top?: number;
+  width?: number;
+  height?: number;
+}
+
+const FALLBACK_WIDTH = 388;
+const FALLBACK_HEIGHT = 500;
+
 export interface BackgroundDeps {
   storageArea?: StorageAreaLike;
   cacheStore?: TranslationCacheStore;
   alarms?: AlarmsApiLike;
+  action?: { onClicked?: { addListener(callback: (tab: ActionTab) => void): void } };
+  tabs?: { sendMessage(tabId: number, message: ContentCommandMessage): Promise<unknown> };
+  windows?: {
+    create(options: {
+      url: string; type: 'popup'; width: number; height: number; focused: boolean; left?: number; top?: number;
+    }): Promise<WindowLike | undefined>;
+    update(id: number, options: { focused: boolean; state?: 'normal' }): Promise<WindowLike | undefined>;
+    getCurrent(): Promise<WindowLike>;
+    getAll?(options: { populate: boolean; windowTypes: ['popup'] }): Promise<WindowLike[]>;
+    onRemoved?: { addListener(callback: (id: number) => void): void };
+  };
   runtime?: {
+    getURL?(path: string): string;
     onInstalled: { addListener(callback: () => void): void };
     onStartup?: { addListener(callback: () => void): void };
     onMessage: {
@@ -48,6 +78,10 @@ export interface BackgroundDeps {
     };
   };
   warn?: (message: string, context: Record<string, unknown>) => void;
+}
+
+export function isSupportedXUrl(url: string | undefined): boolean {
+  return url !== undefined && /^https:\/\/(?:x|twitter)\.com(?:\/|\?|#|$)/i.test(url);
 }
 
 const storageWriteTails = new WeakMap<StorageAreaLike, Promise<void>>();
@@ -122,8 +156,13 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
   const api = typeof chrome === 'undefined' ? undefined : chrome;
   const runtime = deps.runtime ?? api?.runtime;
   const alarms = deps.alarms ?? api?.alarms;
+  const action = deps.action ?? api?.action;
+  const tabs = deps.tabs ?? api?.tabs;
+  const windows = deps.windows ?? api?.windows;
   const cacheStore = deps.cacheStore ?? createPersistentTranslationCache();
   const warn = deps.warn ?? console.warn;
+  let fallbackWindowId: number | undefined;
+  let openingFallbackPromise: Promise<void> | undefined;
 
   function reportFailure(operation: string, err: unknown): void {
     const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
@@ -140,6 +179,69 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
     cleanCache();
   }
 
+  async function openFallback(): Promise<void> {
+    if (!windows) return;
+    const popupUrl = runtime?.getURL?.('popup/popup.html');
+    if (!popupUrl) return;
+
+    let existing: WindowLike | undefined;
+    try {
+      const popups = await windows.getAll?.({ populate: true, windowTypes: ['popup'] });
+      existing = fallbackWindowId === undefined
+        ? popups?.find((popup) => popup.tabs?.some((tab) => tab.url === popupUrl))
+        : popups?.find((popup) => popup.id === fallbackWindowId);
+    } catch (err) {
+      reportFailure('find_settings_window', err);
+    }
+
+    const targetId = fallbackWindowId ?? existing?.id;
+    if (targetId !== undefined) {
+      fallbackWindowId = targetId;
+      try {
+        await windows.update(targetId, existing?.state === 'minimized' ? { focused: true, state: 'normal' } : { focused: true });
+        return;
+      } catch (err) {
+        fallbackWindowId = undefined;
+        reportFailure('focus_settings_window', err);
+      }
+    }
+
+    const position: { left?: number; top?: number } = {};
+    try {
+      const { left, top, width, height } = await windows.getCurrent();
+      if (typeof left === 'number' && Number.isFinite(left) && typeof top === 'number' && Number.isFinite(top) &&
+          typeof width === 'number' && Number.isFinite(width) && typeof height === 'number' && Number.isFinite(height)) {
+        position.left = Math.max(0, Math.round(left + (width - FALLBACK_WIDTH) / 2));
+        position.top = Math.max(0, Math.round(top + (height - FALLBACK_HEIGHT) / 2));
+      }
+    } catch (err) {
+      reportFailure('locate_settings_window', err);
+    }
+    const popup = await windows.create({
+      url: popupUrl, type: 'popup', width: FALLBACK_WIDTH, height: FALLBACK_HEIGHT, focused: true, ...position,
+    });
+    fallbackWindowId = popup?.id;
+  }
+
+  async function handleActionClick(tab: ActionTab): Promise<void> {
+    if (typeof tab?.id === 'number' && (tab.url === undefined || isSupportedXUrl(tab.url))) {
+      try {
+        const response: unknown = await tabs?.sendMessage(tab.id, { type: 'TOGGLE_SETTINGS_PANEL' });
+        if (typeof response === 'object' && response !== null && 'ok' in response && response.ok === true) return;
+      } catch (err) {
+        reportFailure('toggle_settings_panel', err);
+      }
+    }
+    openingFallbackPromise ??= openFallback()
+      .catch((err) => reportFailure('open_settings_window', err))
+      .finally(() => { openingFallbackPromise = undefined; });
+    await openingFallbackPromise;
+  }
+
+  action?.onClicked?.addListener(handleActionClick);
+  windows?.onRemoved?.addListener((id) => {
+    if (id === fallbackWindowId) fallbackWindowId = undefined;
+  });
   runtime?.onInstalled.addListener(initialize);
   runtime?.onStartup?.addListener(initialize);
   alarms?.onAlarm.addListener((alarm) => {

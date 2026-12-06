@@ -10,7 +10,7 @@
     "https://api.x.com/*"
   ],
   "action": {
-    "default_popup": "popup/popup.html"
+    "default_title": "X Auto Translate"
   },
   "background": {
     "service_worker": "background/index.js",

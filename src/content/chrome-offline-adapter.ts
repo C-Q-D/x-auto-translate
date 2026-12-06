@@ -1,0 +1,471 @@
+import { errResult, okResult } from '../shared/errors.ts';
+import type { ErrorCode, Result, TranslatedPost } from '../shared/errors.ts';
+import {
+  computeDownloadPercent,
+  getDefaultLanguageDetectorCtor,
+  getDefaultTranslatorCtor,
+  OFFLINE_TARGET_LANGUAGE,
+} from '../shared/offline-languages.ts';
+import type {
+  ChromeLanguageDetector,
+  ChromeLanguageDetectorConstructor,
+  ChromeTranslator,
+  ChromeTranslatorConstructor,
+  OfflinePackController,
+  OfflinePackSnapshot,
+  OfflinePackState,
+} from '../shared/offline-languages.ts';
+import { extractSourceDomSegments, safeEncodeURIComponent } from './format-guard.ts';
+import type { OriginalAnchor, SourceDomSegment } from './format-guard.ts';
+
+export const DEFAULT_OFFLINE_TRANSLATE_TIMEOUT_MS = 15_000;
+export const DEFAULT_OFFLINE_DOWNLOAD_WAIT_MS = 45_000;
+
+export interface ChromeOfflineAdapterDeps {
+  getTranslatorCtor?: () => ChromeTranslatorConstructor | null;
+  getLanguageDetectorCtor?: () => ChromeLanguageDetectorConstructor | null;
+  hasUserActivation?: () => boolean;
+  translateTimeoutMs?: number;
+  downloadWaitMs?: number;
+}
+
+interface OfflineTranslateRequest {
+  tweetId: string;
+  textEl: HTMLElement;
+  lang: string | null;
+}
+
+export interface ChromeOfflineAdapter extends OfflinePackController {
+  translate(request: OfflineTranslateRequest, signal: AbortSignal): Promise<Result<TranslatedPost>>;
+  prewarm(sourceLanguage: string): void;
+  resolveSourceLanguageSync(textEl: HTMLElement, lang: string | null): string | null;
+  stop(): void;
+}
+
+const LEGACY_LANGUAGES = new Map([['in', 'id'], ['iw', 'he'], ['ji', 'yi'], ['jw', 'jv']]);
+const PLACEHOLDER_LANGUAGES = new Set(['zh', 'und', 'zxx', 'qme', 'qht', 'qam', 'art', 'qst', 'qct', 'mul']);
+const LANGUAGE_TAG = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/;
+const SCRIPT_LANGUAGES = [
+  ['th', /\p{Script=Thai}/gu],
+  ['el', /\p{Script=Greek}/gu],
+  ['he', /\p{Script=Hebrew}/gu],
+  ['ka', /\p{Script=Georgian}/gu],
+  ['hy', /\p{Script=Armenian}/gu],
+  ['ar', /\p{Script=Arabic}/gu],
+  ['hi', /\p{Script=Devanagari}/gu],
+  ['ru', /\p{Script=Cyrillic}/gu],
+  ['en', /\p{Script=Latin}/gu],
+] as const;
+
+function normalizeLanguage(lang: string | null | undefined): string | null {
+  const [primary, ...parts] = (lang ?? '').trim().toLowerCase().replace(/_/g, '-').split('-');
+  const tag = [LEGACY_LANGUAGES.get(primary) ?? primary, ...parts].join('-');
+  if (PLACEHOLDER_LANGUAGES.has(primary) || /^q[a-t][a-z]$/.test(primary)) return null;
+  return LANGUAGE_TAG.test(tag) ? tag : null;
+}
+
+function analyzeLanguage(segments: SourceDomSegment[], lang: string | null) {
+  const text = segments.flatMap((segment) => segment.type === 'text' ? [segment.text] : []).join(' ');
+  const letters = text
+    .replace(/(?:https?:\/\/|www\.)\S+/gi, ' ')
+    .replace(/[@＠#＃][\p{L}\p{M}\p{N}_]+/gu, ' ')
+    .replace(/\P{Letter}/gu, '');
+  const totalLetters = Array.from(letters).length;
+  const hanCount = letters.match(/\p{Script=Han}/gu)?.length ?? 0;
+  const kanaCount = letters.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+  const hangulCount = letters.match(/\p{Script=Hangul}/gu)?.length ?? 0;
+  const latinCount = letters.match(/\p{Script=Latin}/gu)?.length ?? 0;
+  const nonHanLetters = totalLetters - hanCount;
+
+  let preferred = normalizeLanguage(lang);
+  if (kanaCount > 0 && (kanaCount >= latinCount ||
+      (nonHanLetters > 0 && (kanaCount + hanCount) / totalLetters >= 0.5 && kanaCount / nonHanLetters >= 0.3))) {
+    preferred = 'ja';
+  } else if (hangulCount > 0 && (hangulCount >= latinCount ||
+      (nonHanLetters > 0 && hangulCount / nonHanLetters >= 0.3))) {
+    preferred = 'ko';
+  }
+
+  let heuristic: string | null = null;
+  let maxLetters = 0;
+  for (const [language, script] of SCRIPT_LANGUAGES) {
+    const count = letters.match(script)?.length ?? 0;
+    if (count > maxLetters) {
+      heuristic = language;
+      maxLetters = count;
+    }
+  }
+  return { text, preferred, heuristic, nonHanLetters };
+}
+
+function canTranslate(text: string, sourceLanguage: string): boolean {
+  const primary = sourceLanguage.split('-', 1)[0];
+  if (primary === 'ja' || primary === 'ko') return /\p{Letter}|\p{Script=Han}/u.test(text);
+  return /(?=\p{Letter})\P{Script=Han}/u.test(text);
+}
+
+function errorName(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'name' in error && typeof error.name === 'string'
+    ? error.name : undefined;
+}
+
+function failureState(error: unknown): 'downloadable' | 'unavailable' | 'error' {
+  const name = errorName(error);
+  if (name === 'NotAllowedError') return 'downloadable';
+  if (name === 'NotSupportedError') return 'unavailable';
+  return 'error';
+}
+
+const ERROR_DETAILS = {
+  CANCELLED: 'Translation cancelled',
+  CHROME_OFFLINE_UNAVAILABLE: 'Chrome offline translation unavailable',
+  CHROME_OFFLINE_NEEDS_DOWNLOAD: 'Chrome offline language pack requires a download',
+  CHROME_OFFLINE_DOWNLOADING: 'Chrome offline language pack is downloading',
+  CHROME_OFFLINE_ERROR: 'Chrome offline translation failed',
+} satisfies Partial<Record<ErrorCode, string>>;
+
+type OfflineErrorCode = keyof typeof ERROR_DETAILS;
+
+function fail(code: OfflineErrorCode, sourceLanguage?: string): Result<TranslatedPost> {
+  return errResult(code, ERROR_DETAILS[code], undefined, sourceLanguage);
+}
+
+class WaitInterrupted extends Error {
+  readonly code: OfflineErrorCode;
+
+  constructor(code: OfflineErrorCode) {
+    super(ERROR_DETAILS[code]);
+    this.code = code;
+  }
+}
+
+async function waitFor<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+  timeout?: { ms: number; code: OfflineErrorCode },
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: () => void = () => {};
+  const interrupted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new WaitInterrupted('CANCELLED'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (timeout && timeout.ms > 0) {
+      timer = setTimeout(() => reject(new WaitInterrupted(timeout.code)), timeout.ms);
+    }
+  });
+  try {
+    if (signal.aborted) throw new WaitInterrupted('CANCELLED');
+    // The race attaches rejection handlers even when Chrome settles after we stop waiting.
+    return await Promise.race([Promise.resolve().then(() => {
+      if (signal.aborted) throw new WaitInterrupted('CANCELLED');
+      return operation();
+    }), interrupted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function safeDestroy(instance: { destroy?(): void } | null): void {
+  try {
+    instance?.destroy?.();
+  } catch {
+    // An instance can already have been destroyed by Chrome. Continue releasing the rest.
+  }
+}
+
+function anchorToken(anchor: OriginalAnchor): string | null {
+  const prefix = anchor.kind === 'mention' ? /^[@＠]/ : /^[#＃]/;
+  if (anchor.kind === 'url' || !prefix.test(anchor.label)) return null;
+  const stripped = anchor.label.slice(1);
+  if (!stripped || stripped.toLowerCase() !== anchor.normalizedKey.slice(anchor.kind.length + 1)) return null;
+  return safeEncodeURIComponent(stripped) === null ? null : stripped;
+}
+
+export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}): ChromeOfflineAdapter {
+  const getTranslatorCtor = deps.getTranslatorCtor ?? getDefaultTranslatorCtor;
+  const getLanguageDetectorCtor = deps.getLanguageDetectorCtor ?? getDefaultLanguageDetectorCtor;
+  const hasUserActivation = deps.hasUserActivation ?? (() => globalThis.navigator?.userActivation?.isActive === true);
+  const translateTimeoutMs = deps.translateTimeoutMs ?? DEFAULT_OFFLINE_TRANSLATE_TIMEOUT_MS;
+  const downloadWaitMs = deps.downloadWaitMs ?? DEFAULT_OFFLINE_DOWNLOAD_WAIT_MS;
+  let stopGeneration = 0;
+  const instances = new Map<string, ChromeTranslator>();
+  const creatingPromises = new Map<string, Promise<ChromeTranslator>>();
+  const snapshots = new Map<string, OfflinePackSnapshot>();
+  const listeners = new Set<(snapshot: OfflinePackSnapshot) => void>();
+  let detectorInstance: ChromeLanguageDetector | null = null;
+  let detectorPromise: Promise<ChromeLanguageDetector | null> | null = null;
+
+  function publish(sourceLanguage: string, state: OfflinePackState, progress: number | null = null): OfflinePackSnapshot {
+    const snapshot = { sourceLanguage, state, progress };
+    snapshots.set(sourceLanguage, snapshot);
+    for (const listener of listeners) listener(snapshot);
+    return snapshot;
+  }
+
+  function activeSnapshot(lang: string): OfflinePackSnapshot | null {
+    if (instances.has(lang)) return { sourceLanguage: lang, state: 'available', progress: 100 };
+    if (creatingPromises.has(lang)) return snapshots.get(lang) ?? { sourceLanguage: lang, state: 'downloading', progress: null };
+    return null;
+  }
+
+  function startCreate(lang: string, ctor: ChromeTranslatorConstructor): Promise<ChromeTranslator> {
+    const gen = stopGeneration;
+    let promise: Promise<ChromeTranslator> | undefined;
+    let creation: Promise<ChromeTranslator>;
+    try {
+      creation = ctor.create({
+        sourceLanguage: lang,
+        targetLanguage: OFFLINE_TARGET_LANGUAGE,
+        monitor(monitor) {
+          monitor.addEventListener('downloadprogress', (event) => {
+            if (!promise || gen !== stopGeneration || creatingPromises.get(lang) !== promise) return;
+            const progress = computeDownloadPercent(event);
+            if (progress !== null) publish(lang, 'downloading', progress);
+          });
+        },
+      });
+    } catch (error) {
+      creation = Promise.reject(error);
+    }
+    promise = Promise.resolve(creation).then((instance) => {
+      if (gen !== stopGeneration || creatingPromises.get(lang) !== promise) {
+        safeDestroy(instance);
+        return instance;
+      }
+      creatingPromises.delete(lang);
+      const previous = instances.get(lang);
+      if (previous && previous !== instance) safeDestroy(previous);
+      instances.set(lang, instance);
+      publish(lang, 'available', 100);
+      return instance;
+    }, (error: unknown) => {
+      if (creatingPromises.get(lang) === promise) {
+        creatingPromises.delete(lang);
+        if (gen === stopGeneration) publish(lang, failureState(error));
+      }
+      throw error;
+    });
+    creatingPromises.set(lang, promise);
+    // The download can outlive every caller. Its rejection still publishes a failure snapshot.
+    void promise.catch(() => {});
+    publish(lang, 'downloading');
+    return promise;
+  }
+
+  function startDownload(sourceLanguage: string): OfflinePackSnapshot {
+    const lang = normalizeLanguage(sourceLanguage);
+    if (!lang) return { sourceLanguage, state: 'unavailable', progress: null };
+    const active = activeSnapshot(lang);
+    if (active) return active;
+    const ctor = getTranslatorCtor();
+    if (!ctor) return publish(lang, 'unsupported');
+    startCreate(lang, ctor);
+    return snapshots.get(lang) ?? { sourceLanguage: lang, state: 'downloading', progress: null };
+  }
+
+  async function getAvailability(sourceLanguage: string): Promise<OfflinePackSnapshot> {
+    const lang = normalizeLanguage(sourceLanguage);
+    if (!lang) return { sourceLanguage, state: 'unavailable', progress: null };
+    const active = activeSnapshot(lang);
+    if (active) return active;
+    const ctor = getTranslatorCtor();
+    if (!ctor) return publish(lang, 'unsupported');
+    const gen = stopGeneration;
+    const previous = snapshots.get(lang);
+    let state: OfflinePackState;
+    try {
+      state = await ctor.availability({ sourceLanguage: lang, targetLanguage: OFFLINE_TARGET_LANGUAGE });
+    } catch (error) {
+      state = failureState(error);
+    }
+    const latest = activeSnapshot(lang) ?? snapshots.get(lang);
+    if (gen !== stopGeneration || latest !== previous) {
+      return latest ?? { sourceLanguage: lang, state: 'checking', progress: null };
+    }
+    return publish(lang, state, state === 'available' ? 100 : null);
+  }
+
+  function acquireDetector(): Promise<ChromeLanguageDetector | null> {
+    if (detectorInstance) return Promise.resolve(detectorInstance);
+    if (detectorPromise) return detectorPromise;
+    const ctor = getLanguageDetectorCtor();
+    if (!ctor?.availability) return Promise.resolve(null);
+    const gen = stopGeneration;
+    const pending = Promise.resolve().then(async () => {
+      if (gen !== stopGeneration || detectorPromise !== pending ||
+          await ctor.availability?.() !== 'available' ||
+          gen !== stopGeneration || detectorPromise !== pending) return null;
+      const instance = await ctor.create();
+      if (gen !== stopGeneration || detectorPromise !== pending) {
+        safeDestroy(instance);
+        return null;
+      }
+      detectorInstance = instance;
+      return instance;
+    }).finally(() => {
+      if (detectorPromise === pending) detectorPromise = null;
+    });
+    detectorPromise = pending;
+    return pending;
+  }
+
+  async function resolveSourceLanguage(
+    analysis: ReturnType<typeof analyzeLanguage>,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    if (analysis.preferred) return analysis.preferred;
+    if (analysis.nonHanLetters === 0) return null;
+    try {
+      const detector = await waitFor(acquireDetector, signal, { ms: translateTimeoutMs, code: 'CHROME_OFFLINE_ERROR' });
+      if (detector) {
+        const results = await waitFor(() => detector.detect(analysis.text, { signal }), signal,
+          { ms: translateTimeoutMs, code: 'CHROME_OFFLINE_ERROR' });
+        for (const result of results) {
+          const lang = normalizeLanguage(result.detectedLanguage);
+          if (lang && (result.confidence ?? 0) >= 0.5) return lang;
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      // Language detection is optional. The local script rules still apply if Chrome fails.
+    }
+    return analysis.heuristic;
+  }
+
+  async function acquireTranslator(lang: string, signal: AbortSignal, gen: number): Promise<ChromeTranslator> {
+    const cached = instances.get(lang);
+    if (cached) return cached;
+    let pending = creatingPromises.get(lang);
+    if (!pending) {
+      const ctor = getTranslatorCtor();
+      if (!ctor) throw new WaitInterrupted('CHROME_OFFLINE_UNAVAILABLE');
+      const availability = await waitFor(
+        () => ctor.availability({ sourceLanguage: lang, targetLanguage: OFFLINE_TARGET_LANGUAGE }), signal,
+      );
+      if (signal.aborted || gen !== stopGeneration) throw new WaitInterrupted('CANCELLED');
+      const ready = instances.get(lang);
+      if (ready) return ready;
+      pending = creatingPromises.get(lang);
+      if (!pending) {
+        if (availability === 'unavailable') throw new WaitInterrupted('CHROME_OFFLINE_UNAVAILABLE');
+        if (availability !== 'available' && !hasUserActivation()) {
+          throw new WaitInterrupted(availability === 'downloading' ? 'CHROME_OFFLINE_DOWNLOADING' : 'CHROME_OFFLINE_NEEDS_DOWNLOAD');
+        }
+        pending = startCreate(lang, ctor);
+      }
+    }
+    return waitFor(() => pending, signal, { ms: downloadWaitMs, code: 'CHROME_OFFLINE_DOWNLOADING' });
+  }
+
+  async function translateLine(translator: ChromeTranslator, core: string, signal: AbortSignal): Promise<string> {
+    const callController = new AbortController();
+    try {
+      const translated = await waitFor(() => translator.translate(core, { signal: callController.signal }), signal,
+        { ms: translateTimeoutMs, code: 'CHROME_OFFLINE_ERROR' });
+      if (!translated.trim()) throw new WaitInterrupted('CHROME_OFFLINE_ERROR');
+      return translated.replace(/[\r\n]+/g, ' ');
+    } catch (error) {
+      if (error instanceof WaitInterrupted) {
+        callController.abort();
+        throw error;
+      }
+      throw new WaitInterrupted('CHROME_OFFLINE_ERROR');
+    }
+  }
+
+  async function translate(request: OfflineTranslateRequest, signal: AbortSignal): Promise<Result<TranslatedPost>> {
+    if (signal.aborted) return fail('CANCELLED');
+    const gen = stopGeneration;
+    const segments = extractSourceDomSegments(request.textEl);
+    let sourceLanguage: string | null = null;
+    try {
+      sourceLanguage = await resolveSourceLanguage(analyzeLanguage(segments, request.lang), signal);
+      if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
+      if (!sourceLanguage) return fail('CHROME_OFFLINE_UNAVAILABLE');
+      const lang = sourceLanguage;
+      if (!segments.some((segment) => segment.type === 'text' && canTranslate(segment.text, lang))) {
+        return fail('CHROME_OFFLINE_UNAVAILABLE', lang);
+      }
+      const translator = await acquireTranslator(lang, signal, gen);
+      const entities: TranslatedPost['entities'] = { urls: [], userMentions: [], hashtags: [] };
+      const outputParts: string[] = [];
+      let codePointCursor = 0;
+
+      function append(piece: string): [number, number] {
+        const start = codePointCursor;
+        outputParts.push(piece);
+        codePointCursor += Array.from(piece).length;
+        return [start, codePointCursor];
+      }
+
+      for (const segment of segments) {
+        if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
+        if (segment.type === 'newline') {
+          append(segment.text);
+        } else if (segment.type === 'anchor') {
+          const { anchor } = segment;
+          const token = anchorToken(anchor);
+          if (anchor.kind === 'mention' && token !== null) {
+            entities.userMentions.push({ indices: append(anchor.label), screenName: token });
+          } else if (anchor.kind === 'hashtag' && token !== null) {
+            entities.hashtags.push({ indices: append(anchor.label), text: token });
+          } else {
+            entities.urls.push({ indices: append(anchor.href), url: anchor.href, displayUrl: anchor.label });
+          }
+        } else if (canTranslate(segment.text, lang)) {
+          const leadingWs = /^\s*/u.exec(segment.text)?.[0] ?? '';
+          const trailingWs = /\s*$/u.exec(segment.text)?.[0] ?? '';
+          const core = segment.text.slice(leadingWs.length, segment.text.length - trailingWs.length);
+          append(leadingWs + await translateLine(translator, core, signal) + trailingWs);
+        } else {
+          append(segment.text);
+        }
+      }
+      if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
+      return okResult({ tweetId: request.tweetId, text: outputParts.join(''), entities });
+    } catch (error) {
+      if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
+      if (error instanceof WaitInterrupted) return fail(error.code, sourceLanguage ?? undefined);
+      const state = failureState(error);
+      return fail(state === 'downloadable' ? 'CHROME_OFFLINE_NEEDS_DOWNLOAD'
+        : state === 'unavailable' ? 'CHROME_OFFLINE_UNAVAILABLE' : 'CHROME_OFFLINE_ERROR', sourceLanguage ?? undefined);
+    }
+  }
+
+  function stop(): void {
+    const inFlightLangs = [...creatingPromises.keys()];
+    stopGeneration += 1;
+    for (const instance of instances.values()) safeDestroy(instance);
+    safeDestroy(detectorInstance);
+    instances.clear();
+    creatingPromises.clear();
+    detectorInstance = null;
+    detectorPromise = null;
+    snapshots.clear();
+    for (const lang of inFlightLangs) {
+      publish(lang, 'checking');
+      void getAvailability(lang);
+    }
+  }
+
+  return {
+    translate,
+    startDownload,
+    prewarm: startDownload,
+    getAvailability,
+    getSnapshot(sourceLanguage) {
+      const lang = normalizeLanguage(sourceLanguage);
+      return lang ? snapshots.get(lang) ?? null : null;
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    resolveSourceLanguageSync(textEl, lang) {
+      const analysis = analyzeLanguage(extractSourceDomSegments(textEl), lang);
+      return analysis.preferred ?? analysis.heuristic;
+    },
+    stop,
+  };
+}

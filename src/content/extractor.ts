@@ -2,6 +2,7 @@ export interface FeedCandidate {
   tweetId: string;
   textEl: HTMLElement;
   rawText: string;
+  lang: string | null;
   isTruncated: boolean;
 }
 
@@ -188,6 +189,7 @@ export function extractFeedCandidate(article: Element): FeedCandidate | null {
     tweetId,
     textEl: outerTextEl,
     rawText,
+    lang,
     isTruncated: isTruncatedFoldedArticle(article),
   };
 }
