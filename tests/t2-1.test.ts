@@ -11,6 +11,7 @@ import { createContentController } from '../src/content/index.ts';
 import { parseNativeTranslationResponse } from '../src/content/x-native-adapter.ts';
 import {
   CACHE_SCHEMA_VERSION,
+  MAX_SOURCE_PREVIEW_LENGTH,
   buildSourceFingerprint,
   computeSourceHash,
   createPersistentTranslationCache,
@@ -167,7 +168,10 @@ test('source fingerprints retain line breaks, safe emoji and exact link targets 
     assert.equal(fingerprint.sourcePreview, 'fallback text');
     assert.equal(fingerprint.sourceHash, computeSourceHash(canonical));
   }
-  assert.equal(buildSourceFingerprint('𠮷'.repeat(401), 'ignored', false).sourcePreview, '𠮷'.repeat(400));
+  assert.equal(
+    buildSourceFingerprint('𠮷'.repeat(MAX_SOURCE_PREVIEW_LENGTH + 1), 'ignored', false).sourcePreview,
+    '𠮷'.repeat(MAX_SOURCE_PREVIEW_LENGTH),
+  );
 });
 
 test('writes separate cache keys and batches unique getMany keys into one storage read', async () => {
@@ -207,6 +211,54 @@ test('reads until 24h minus one millisecond and deletes at exactly 24h without r
   assert.equal(await cache.get(entry.tweetId, entry), null);
   assert.deepEqual(removals, [[key]]);
   assert.equal(rows.has(key), false);
+});
+
+test('an expired cache read preserves a concurrent write for the same tweet', async (t) => {
+  for (const scenario of ['same fingerprint', 'edited fingerprint'] as const) {
+    await t.test(scenario, async () => {
+      const { area, rows, gets, removals } = testStorage();
+      const { article, textEl, tweetId } = loadPost();
+      const cache = createPersistentTranslationCache({ area, now: () => startTime });
+      const original = fromFixture(article);
+      const key = makeCacheKey(tweetId);
+      rows.set(key, storedEntry(original, startTime - day));
+
+      if (scenario === 'edited fingerprint') {
+        const span = find(textEl, 'span');
+        span.textContent = (span.textContent ?? '').replace('now included', 'now available');
+      }
+      const edited = fromFixture(article);
+      const fresh = {
+        ...edited,
+        translated: { ...edited.translated, text: edited.translated.text.replace('了解更多', '详情') },
+      };
+      assert.equal(fresh.sourceHash === original.sourceHash, scenario === 'same fingerprint');
+      assert.notEqual(fresh.translated.text, original.translated.text);
+      const freshRecord = storedEntry(fresh);
+
+      const get = area.get;
+      let releaseRead: (() => void) | undefined;
+      const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+      area.get = async (keys) => {
+        const snapshot = get(keys);
+        if (gets.length === 1) await readGate;
+        return snapshot;
+      };
+      const read = cache.get(tweetId, original);
+      let hit: TranslationCacheEntry | null;
+      try {
+        assert.deepEqual(gets, [[key]]);
+        assert.equal(await cache.set(fresh), 'written');
+        assert.deepEqual(rows.get(key), freshRecord);
+      } finally {
+        releaseRead?.();
+        hit = await read;
+      }
+      assert.deepEqual(hit, scenario === 'same fingerprint' ? freshRecord : null);
+      assert.deepEqual(removals, []);
+      assert.deepEqual(rows.get(key), freshRecord);
+    });
+  }
 });
 
 test('counts cache keys lightly and evicts by updatedAt even when insertion times are out of order', async () => {
@@ -280,6 +332,21 @@ test('overflow evicts to 90 percent in one scan and scheduled cleanup uses the s
   assert.deepEqual(await cache.cleanupExpiredAndEvict(), { removedExpired: 0, removedInvalid: 0, removedEvicted: 1 });
   assert.deepEqual(removals, [keys.slice(0, 3), [keys[0]]]);
   assert.deepEqual([...rows.keys()], keys.slice(3));
+});
+
+test('overflow preserves every valid entry when expired entries free enough space', async () => {
+  const { area, rows, removals } = testStorage();
+  const cache = createPersistentTranslationCache({ area, now: () => startTime, maxEntries: 20 });
+  const { article, tweetId } = loadPost();
+  const [fresh, firstExpired, secondExpired, ...validEntries] = Array.from({ length: 21 }, (_, index) =>
+    fromFixture(article, String(BigInt(tweetId) + BigInt(index))));
+  const expiredEntries = [firstExpired, secondExpired];
+  for (const entry of validEntries) rows.set(makeCacheKey(entry.tweetId), storedEntry(entry, startTime - 1));
+  for (const entry of expiredEntries) rows.set(makeCacheKey(entry.tweetId), storedEntry(entry, startTime - day));
+
+  assert.equal(await cache.set(fresh), 'written');
+  assert.deepEqual(removals, [expiredEntries.map((entry) => makeCacheKey(entry.tweetId))]);
+  assert.deepEqual([...rows.keys()], [...validEntries, fresh].map((entry) => makeCacheKey(entry.tweetId)));
 });
 
 test('a cache hit can finish before a write blocked in overflow cleanup', async () => {
@@ -444,6 +511,53 @@ test('folded and full X-native sources reuse only matching visible text and link
   }
 });
 
+test('folded X-native cache detects a visible edit beyond 400 canonical characters after links', async () => {
+  const post = loadPost('folded-show-more-button.html');
+  const { article, doc, textEl, tweetId } = post;
+  const span = find(textEl, 'span');
+  const visibleText = (span.textContent ?? '').split(', truncated at')[0];
+  const lastPhrase = 'the ecosystem';
+  assert.ok(visibleText.endsWith(lastPhrase));
+  span.textContent = visibleText.slice(0, -lastPhrase.length).trimEnd();
+
+  const link = find(loadPost().textEl, 'a[href]');
+  const href = link.getAttribute('href');
+  assert.ok(href);
+  for (let index = 1; index <= 6; index += 1) {
+    const clone = link.cloneNode(true) as Element;
+    clone.setAttribute('href', `${href}${index}`);
+    textEl.append(doc.createTextNode(' '), clone);
+  }
+  const editable = doc.createTextNode(` ${lastPhrase}`);
+  textEl.append(editable, doc.createTextNode('...'));
+  const plainLength = extractPlainComparableText(textEl).length;
+  const canonical = extractCanonicalSourceText(textEl);
+  assert.ok(plainLength >= 240 && plainLength <= 280);
+  assert.equal(canonical.match(/\[href:/gu)?.length, 6);
+  assert.ok(canonical.indexOf(lastPhrase) > 400);
+
+  const { area, rows, removals } = testStorage();
+  const cache = createPersistentTranslationCache({ area, now: () => startTime });
+  const folded = fromFixture(article);
+  const key = makeCacheKey(tweetId);
+  assert.equal(folded.sourceTruncated, true);
+  assert.equal(await cache.set(folded), 'written');
+
+  unfoldPost(post);
+  let full = sourceOf(article);
+  assert.equal(full.sourceTruncated, false);
+  assert.notEqual(full.sourceHash, folded.sourceHash);
+  assert.deepEqual(await cache.get(tweetId, full), storedEntry(folded));
+  assert.deepEqual(removals, []);
+
+  editable.nodeValue = ' the community';
+  full = sourceOf(article);
+  assert.equal(full.sourcePreview.slice(0, 400), folded.sourcePreview.slice(0, 400));
+  assert.equal(await cache.get(tweetId, full), null);
+  assert.deepEqual(removals, [[key]]);
+  assert.equal(rows.has(key), false);
+});
+
 test('LLM cache priority survives a concurrent free write and accepts free updates after edits or expiry', async () => {
   const { area, rows, writes } = testStorage();
   let now = startTime;
@@ -494,7 +608,7 @@ test('batch reads delete corrupt, old-schema and mismatched entries without losi
 
   assert.deepEqual(await cache.getMany([valid, ...entries].map((entry) => ({ tweetId: entry.tweetId, source: entry }))),
     new Map([[tweetId, valid]]));
-  assert.deepEqual(gets, [[validKey, ...keys]]);
+  assert.deepEqual(gets, [[validKey, ...keys], keys]);
   assert.deepEqual(removals, [keys]);
   assert.deepEqual([...rows.entries()], [[validKey, valid]]);
 });

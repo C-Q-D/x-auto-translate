@@ -11,6 +11,7 @@ export const CACHE_EVICTION_HYSTERESIS_RATIO = 0.1;
 export const CACHE_HYSTERESIS_MIN_ENTRIES = 20;
 export const CACHE_CLEANUP_ALARM_NAME = 'xat_cache_cleanup';
 export const CACHE_CLEANUP_PERIOD_MINUTES = 60;
+export const MAX_SOURCE_PREVIEW_LENGTH = 1000;
 
 export const CACHE_TIERS = ['free', 'llm'] as const;
 export type CacheTier = (typeof CACHE_TIERS)[number];
@@ -94,7 +95,7 @@ export function buildSourceFingerprint(
   const preview = previewText.replace(/\s+/gu, ' ').trim().replace(/(?:…|\.\.\.)+$/u, '').trim();
   return {
     sourceHash: computeSourceHash(canonicalText),
-    sourcePreview: Array.from(preview).slice(0, 400).join(''),
+    sourcePreview: Array.from(preview).slice(0, MAX_SOURCE_PREVIEW_LENGTH).join(''),
     sourceTruncated,
   };
 }
@@ -233,7 +234,7 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
         valid.push(entry);
       }
     }
-    if (valid.length > targetMaxEntries) {
+    if (valid.length > maxEntries) {
       valid.sort((a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt || a.tweetId.localeCompare(b.tweetId));
       const evicted = valid.slice(0, valid.length - targetMaxEntries);
       result.removedEvicted = evicted.length;
@@ -254,17 +255,42 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
     }
     const stored = await withTimeout(area.get([...byKey.keys()]), operationTimeoutMs);
     const nowMs = now();
-    const staleKeys: string[] = [];
+    const staleCandidates: Array<{ key: string; observed: unknown }> = [];
     for (const [key, { tweetId, source }] of byKey) {
       if (!Object.hasOwn(stored, key)) continue;
       const entry = stored[key];
       if (isValidCacheEntry(entry, tweetId) && !isEntryExpired(entry, nowMs, ttlMs) && isSourceCompatible(entry, source)) {
         hits.set(tweetId, entry);
       } else {
-        staleKeys.push(key);
+        staleCandidates.push({ key, observed: entry });
       }
     }
-    if (staleKeys.length) await removeWithTimeout(area, staleKeys);
+    if (staleCandidates.length === 0) return hits;
+
+    await runWriteInOrder(async () => {
+      const staleKeys = staleCandidates.map(({ key }) => key);
+      const latest = await withTimeout(area.get(staleKeys), operationTimeoutMs);
+      const verifyNowMs = now();
+      const confirmedStale: string[] = [];
+      for (const { key, observed } of staleCandidates) {
+        if (!Object.hasOwn(latest, key)) continue;
+        const { tweetId, source } = byKey.get(key)!;
+        const current = latest[key];
+        if (!isValidCacheEntry(current, tweetId) || isEntryExpired(current, verifyNowMs, ttlMs)) {
+          confirmedStale.push(key);
+        } else if (isSourceCompatible(current, source)) {
+          hits.set(tweetId, current);
+        } else if (isValidCacheEntry(observed, tweetId) &&
+          observed.updatedAt === current.updatedAt &&
+          observed.createdAt === current.createdAt &&
+          observed.sourceHash === current.sourceHash &&
+          observed.tier === current.tier &&
+          observed.provider === current.provider) {
+          confirmedStale.push(key);
+        }
+      }
+      if (confirmedStale.length > 0) await removeWithTimeout(area, confirmedStale);
+    });
     return hits;
   };
 
