@@ -1,8 +1,10 @@
 export const STORAGE_KEYS = {
   ENABLED: 'xat_enabled',
+  BATCH_SIZE: 'xat_batch_size',
 } as const;
 
 export const DEFAULT_ENABLED = true;
+export const DEFAULT_BATCH_SIZE = 20;
 
 export interface StorageAreaLike {
   get(keys: string | string[]): Promise<Record<string, unknown>>;
@@ -44,4 +46,27 @@ export async function writeEnabled(
   area: StorageAreaLike = getDefaultStorageArea(),
 ): Promise<void> {
   await area.set({ [STORAGE_KEYS.ENABLED]: enabled });
+}
+
+export function parseBatchSize(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 1 ? raw : null;
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/u.test(raw)) return null;
+
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && String(parsed) === raw ? parsed : null;
+}
+
+export async function readBatchSize(area: StorageAreaLike = getDefaultStorageArea()): Promise<number> {
+  const stored = await area.get(STORAGE_KEYS.BATCH_SIZE);
+  const value = stored[STORAGE_KEYS.BATCH_SIZE];
+  return typeof value === 'number' && parseBatchSize(value) !== null ? value : DEFAULT_BATCH_SIZE;
+}
+
+export async function writeBatchSize(
+  batchSize: number,
+  area: StorageAreaLike = getDefaultStorageArea(),
+): Promise<void> {
+  const parsed = typeof batchSize === 'number' ? parseBatchSize(batchSize) : null;
+  if (parsed === null) throw new RangeError('Batch size must be a positive safe integer');
+  await area.set({ [STORAGE_KEYS.BATCH_SIZE]: parsed });
 }

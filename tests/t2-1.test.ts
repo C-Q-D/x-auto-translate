@@ -1044,9 +1044,18 @@ test('a mounted translation is kept until its exact expiry or an in-place text o
 
 function holdLookups(cache: TranslationCacheStore) {
   const reads: Array<{ tweetId: string; resolve: (entry: TranslationCacheEntry | null) => void }> = [];
+  const read = (tweetId: string) => new Promise<TranslationCacheEntry | null>((resolve) => reads.push({ tweetId, resolve }));
   const store: TranslationCacheStore = {
     ...cache,
-    get: (tweetId) => new Promise((resolve) => reads.push({ tweetId, resolve })),
+    get: read,
+    async getMany(requests) {
+      const entries = await Promise.all(requests.map(({ tweetId }) => read(tweetId)));
+      const hits = new Map<string, TranslationCacheEntry>();
+      for (const entry of entries) {
+        if (entry) hits.set(entry.tweetId, entry);
+      }
+      return hits;
+    },
   };
   return { reads, store };
 }
@@ -1082,6 +1091,7 @@ test('pending cache lookups prune disconnected targets before evicting the oldes
   const now = () => startTime;
   const { store, reads } = holdLookups(createPersistentTranslationCache({ area: testStorage().area, now }));
   const post = loadPost();
+  post.article.remove();
   const { controller, calls } = startController(post, store, now);
   const articles = Array.from({ length: 102 }, (_, index) => {
     const article = post.article.cloneNode(true) as Element;
@@ -1151,6 +1161,7 @@ test('storage failures fall back to translation and emit only redacted operation
   const store: TranslationCacheStore = {
     ...cache,
     get: async () => { throw new Error('ct0=SECRET_FROM_READ'); },
+    getMany: async () => { throw new Error('ct0=SECRET_FROM_READ'); },
     set: async () => { throw new Error('token=SECRET_FROM_WRITE'); },
   };
   const post = loadPost();

@@ -15,7 +15,7 @@ interface QueueItem<T> {
 
 export class SerialTranslationQueue {
   private readonly concurrency: number;
-  private readonly maxPending: number;
+  private maxPending: number;
   private generation = 0;
   private activeCount = 0;
   private readonly activeControllers = new Set<AbortController>();
@@ -28,6 +28,20 @@ export class SerialTranslationQueue {
 
   get currentGeneration(): number {
     return this.generation;
+  }
+
+  get currentMaxPending(): number {
+    return this.maxPending;
+  }
+
+  get pendingCount(): number {
+    return this.pending.length;
+  }
+
+  setMaxPending(nextMaxPending: number): void {
+    if (Number.isFinite(nextMaxPending)) {
+      this.maxPending = Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(nextMaxPending)));
+    }
   }
 
   enqueue<T>(

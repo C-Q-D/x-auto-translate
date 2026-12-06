@@ -18,6 +18,20 @@
         </div>
         <input id="master-toggle" class="toggle-input" type="checkbox" role="switch" />
       </label>
+      <section class="setting-card">
+        <label class="setting-label" for="batch-size-input">每批最大翻译条数</label>
+        <input
+          id="batch-size-input"
+          class="number-input"
+          type="text"
+          inputmode="numeric"
+          autocomplete="off"
+          spellcheck="false"
+          aria-describedby="batch-size-feedback"
+          aria-invalid="false"
+        />
+        <p id="batch-size-feedback" class="setting-feedback" aria-live="polite">读取中…</p>
+      </section>
     </main>
     <script type="module" src="./index.js"></script>
   </body>

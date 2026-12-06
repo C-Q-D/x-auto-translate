@@ -810,6 +810,7 @@ test('content controller handles virtual-list remount while in-flight, skips det
   // G14 + G13(round2): bootstrap() starts when initialEnabled=true with no change event, AND respects concurrent off event
   const normalBootController = createContentController({
     doc,
+    translate: async () => errResult('CANCELLED', 'bootstrap test'),
     getPathname: () => '/home',
     readEnabledFn: async () => true,
     addStorageChangeListener: () => {},

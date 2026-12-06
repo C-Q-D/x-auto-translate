@@ -1,6 +1,22 @@
 :root {
   color-scheme: light dark;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --accent-color: #1d9bf0;
+  --card-border: color-mix(in srgb, CanvasText 14%, transparent);
+  --input-bg: rgba(15, 23, 42, 0.04);
+  --input-bg-hover: rgba(15, 23, 42, 0.06);
+  --input-border: color-mix(in srgb, CanvasText 18%, transparent);
+  --error-color: #dc2626;
+  --error-bg: rgba(220, 38, 38, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --input-bg: rgba(255, 255, 255, 0.07);
+    --input-bg-hover: rgba(255, 255, 255, 0.1);
+    --error-color: #f87171;
+    --error-bg: rgba(248, 113, 113, 0.1);
+  }
 }
 
 * {
@@ -9,17 +25,20 @@
 
 body {
   margin: 0;
-  width: 248px;
+  width: 272px;
   background: Canvas;
   color: CanvasText;
 }
 
 .popup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   padding: 14px 16px;
 }
 
 .popup-header {
-  margin-bottom: 12px;
+  margin-bottom: 2px;
 }
 
 .popup-title {
@@ -35,7 +54,7 @@ body {
   gap: 12px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, CanvasText 14%, transparent);
+  border: 1px solid var(--card-border);
   cursor: pointer;
 }
 
@@ -60,5 +79,94 @@ body {
   height: 18px;
   margin: 0;
   cursor: pointer;
-  accent-color: #1d9bf0;
+  accent-color: var(--accent-color);
+}
+
+.toggle-input:focus-visible {
+  outline: 1.5px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
+.toggle-input:disabled {
+  cursor: not-allowed;
+}
+
+.setting-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+}
+
+.setting-label {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.number-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: CanvasText;
+  font: inherit;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.number-input:hover:not(:disabled) {
+  background: var(--input-bg-hover);
+}
+
+.number-input:focus {
+  outline: none;
+  border-color: var(--accent-color);
+}
+
+.number-input:focus-visible {
+  outline: 1.5px solid var(--accent-color);
+  outline-offset: 1px;
+  border-color: var(--accent-color);
+}
+
+.number-input.is-invalid,
+.number-input[aria-invalid="true"] {
+  border-color: var(--error-color);
+  background: var(--error-bg);
+}
+
+.number-input.is-invalid:focus-visible,
+.number-input[aria-invalid="true"]:focus-visible {
+  outline-color: var(--error-color);
+  border-color: var(--error-color);
+}
+
+.number-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.setting-feedback {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  opacity: 0.72;
+  transition: color 140ms ease, opacity 140ms ease;
+}
+
+.setting-feedback.is-error {
+  color: var(--error-color);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .number-input,
+  .setting-feedback {
+    transition: none;
+  }
 }

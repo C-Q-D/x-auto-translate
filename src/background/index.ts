@@ -5,7 +5,16 @@ import {
 } from '../shared/cache.ts';
 import type { TranslationCacheStore } from '../shared/cache.ts';
 import type { ExtensionMessage, ExtensionResponse } from '../shared/messages.ts';
-import { DEFAULT_ENABLED, STORAGE_KEYS, readEnabled, writeEnabled } from '../shared/storage.ts';
+import {
+  DEFAULT_BATCH_SIZE,
+  DEFAULT_ENABLED,
+  STORAGE_KEYS,
+  parseBatchSize,
+  readBatchSize,
+  readEnabled,
+  writeBatchSize,
+  writeEnabled,
+} from '../shared/storage.ts';
 import type { StorageAreaLike } from '../shared/storage.ts';
 
 export interface AlarmLike {
@@ -40,10 +49,16 @@ export interface BackgroundDeps {
 }
 
 export async function initializeDefaultState(storageArea: StorageAreaLike = chrome.storage.local): Promise<void> {
-  const existing = await storageArea.get(STORAGE_KEYS.ENABLED);
+  const existing = await storageArea.get([STORAGE_KEYS.ENABLED, STORAGE_KEYS.BATCH_SIZE]);
+  const defaults: Record<string, unknown> = {};
   if (typeof existing[STORAGE_KEYS.ENABLED] !== 'boolean') {
-    await writeEnabled(DEFAULT_ENABLED, storageArea);
+    defaults[STORAGE_KEYS.ENABLED] = DEFAULT_ENABLED;
   }
+  const batchSize = existing[STORAGE_KEYS.BATCH_SIZE];
+  if (typeof batchSize !== 'number' || parseBatchSize(batchSize) === null) {
+    defaults[STORAGE_KEYS.BATCH_SIZE] = DEFAULT_BATCH_SIZE;
+  }
+  if (Object.keys(defaults).length > 0) await storageArea.set(defaults);
 }
 
 export async function ensureCleanupAlarm(
@@ -53,22 +68,36 @@ export async function ensureCleanupAlarm(
 }
 
 export async function handleMessage(
-  message: ExtensionMessage,
+  message: unknown,
   storageArea?: StorageAreaLike,
 ): Promise<ExtensionResponse> {
   try {
+    if (typeof message !== 'object' || message === null || Array.isArray(message)) {
+      return { ok: false, error: 'INVALID_MESSAGE' };
+    }
+    if (!('type' in message)) return { ok: false, error: 'Unknown message type' };
     if (message.type === 'GET_ENABLED') {
       const enabled = await readEnabled(storageArea);
       return { ok: true, enabled };
     }
     if (message.type === 'SET_ENABLED') {
-      await writeEnabled(Boolean(message.enabled), storageArea);
-      return { ok: true, enabled: Boolean(message.enabled) };
+      const enabled = 'enabled' in message && Boolean(message.enabled);
+      await writeEnabled(enabled, storageArea);
+      return { ok: true, enabled };
+    }
+    if (message.type === 'GET_BATCH_SIZE') {
+      return { ok: true, batchSize: await readBatchSize(storageArea) };
+    }
+    if (message.type === 'SET_BATCH_SIZE') {
+      const parsed = 'batchSize' in message && typeof message.batchSize === 'number'
+        ? parseBatchSize(message.batchSize) : null;
+      if (parsed === null) return { ok: false, error: 'INVALID_BATCH_SIZE' };
+      await writeBatchSize(parsed, storageArea);
+      return { ok: true, batchSize: parsed };
     }
     return { ok: false, error: 'Unknown message type' };
   } catch (err) {
-    const text = err instanceof Error ? err.message : String(err);
-    return { ok: false, error: text };
+    return { ok: false, error: err instanceof Error && err.name ? err.name : 'UnknownError' };
   }
 }
 

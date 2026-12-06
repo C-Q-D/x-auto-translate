@@ -546,9 +546,11 @@ for (const trigger of ['mutation', 'click', 'popstate', 'currententrychange'] as
     const { doc, article: activePost, candidate } = loadForeignFixture();
     const queuedPost = appendForeignFixture(doc, quoteFixture);
     let activeSignal: AbortSignal | undefined;
+    let resolveNewFetch!: (response: Response) => void;
+    const newFetch = new Promise<Response>((resolve) => { resolveNewFetch = resolve; });
     const h = createHarness(doc, '/home', (_input, init) => {
       if (activeSignal) {
-        return Promise.resolve(new Response(nativeResponse));
+        return newFetch;
       }
       const signal = init?.signal;
       assert.ok(signal);
@@ -582,7 +584,8 @@ for (const trigger of ['mutation', 'click', 'popstate', 'currententrychange'] as
 
     assert.equal(requestSignal.aborted, true);
     assert.equal(h.controller.getState().generation, generation + 1);
-    assert.equal(h.controller.getState().pendingTargetCount, 0);
+    assert.equal(h.controller.getState().pendingTargetCount, 1);
+    assert.deepEqual(h.fetchIds, [candidate.tweetId]);
     assert.equal(oldObserver.disconnects, 1);
     assert.equal(h.intersections.length, 2);
     assert.equal(activePost.isConnected, true);
@@ -592,23 +595,25 @@ for (const trigger of ['mutation', 'click', 'popstate', 'currententrychange'] as
     assert.equal(newObserver.observed.has(queuedPost), false);
     assert.equal(newObserver.observed.has(newPost), true);
     oldObserver.show(activePost, queuedPost);
-    assert.equal(h.controller.getState().pendingTargetCount, 0);
+    assert.equal(h.controller.getState().pendingTargetCount, 1);
     const result = await h.adapterRuns[0];
     assert.equal(result.ok, false);
     assert.equal(result.error.code, 'CANCELLED');
     await settle();
     h.flushFrames();
     assert.equal(queuedPost.isConnected, true);
-    assert.deepEqual(h.fetchIds, [candidate.tweetId]);
-    assert.equal(doc.querySelectorAll('[data-xat-root]').length, 0);
+    assert.deepEqual(h.fetchIds, [candidate.tweetId, tweetId(newPost)]);
+    assert.equal(activePost.querySelector('[data-xat-root]'), null);
+    assert.equal(queuedPost.querySelector('[data-xat-root]'), null);
     assert.equal(h.controller.getState().cacheSize, 0);
 
     newObserver.show(newPost);
+    resolveNewFetch(new Response(nativeResponse));
     await settle();
     h.flushFrames();
     assert.deepEqual(h.fetchIds, [candidate.tweetId, tweetId(newPost)]);
     assert.equal(doc.querySelectorAll('[data-xat-root]').length, 1);
-    assert.ok(newPost.querySelector('[data-xat-root]'));
+    assert.ok(newPost.querySelector('[data-xat-state="translated"]'));
     assert.deepEqual(h.warnings, []);
   });
 }
@@ -618,7 +623,10 @@ test('response finishing before a route notification cannot start queued work or
   const queuedPost = appendForeignFixture(doc, quoteFixture);
   let resolveFetch!: (response: Response) => void;
   const pendingFetch = new Promise<Response>((resolve) => { resolveFetch = resolve; });
-  const h = createHarness(doc, '/home', () => pendingFetch);
+  let resolveNewFetch!: (response: Response) => void;
+  const newFetch = new Promise<Response>((resolve) => { resolveNewFetch = resolve; });
+  let fetchCount = 0;
+  const h = createHarness(doc, '/home', () => fetchCount++ === 0 ? pendingFetch : newFetch);
   t.after(h.controller.stop);
   h.controller.start();
   h.intersections[0].show(article, queuedPost);
@@ -629,12 +637,18 @@ test('response finishing before a route notification cannot start queued work or
   assert.equal((await h.adapterRuns[0]).ok, true);
   await settle();
   h.flushFrames();
-  assert.deepEqual(h.fetchIds, [candidate.tweetId]);
+  assert.deepEqual(h.fetchIds, [candidate.tweetId, tweetId(newPost)]);
   assert.equal(h.controller.getState().currentRoute, '/home?tab=following');
   assert.equal(h.controller.getState().cacheSize, 0);
-  assert.equal(h.controller.getState().pendingTargetCount, 0);
+  assert.equal(h.controller.getState().pendingTargetCount, 1);
   assert.ok(h.intersections[1].observed.has(newPost));
-  assert.equal(doc.querySelectorAll('[data-xat-root]').length, 0);
+  assert.equal(article.querySelector('[data-xat-root]'), null);
+  assert.equal(queuedPost.querySelector('[data-xat-root]'), null);
+  resolveNewFetch(new Response(nativeResponse));
+  await settle();
+  h.flushFrames();
+  assert.ok(newPost.querySelector('[data-xat-state="translated"]'));
+  assert.deepEqual(h.fetchIds, [candidate.tweetId, tweetId(newPost)]);
   assert.deepEqual(h.warnings, []);
 });
 
@@ -707,8 +721,6 @@ test('a stale scan frame cannot scan or reset a newer scheduled scan', (t) => {
 for (const skippedRoute of ['/compose/post', '/i/chat']) {
   test('entering ' + skippedRoute + ' preserves the original view and returning resumes translation', async (t) => {
     const { doc, article, candidate } = loadForeignFixture();
-    const pendingPost = appendForeignFixture(doc, quoteFixture);
-    const pendingId = tweetId(pendingPost);
     let holdNextFetch = false;
     let pendingSignal: AbortSignal | undefined;
     const h = createHarness(doc, '/home', (_input, init) => {
@@ -744,6 +756,8 @@ for (const skippedRoute of ['/compose/post', '/i/chat']) {
     assertOriginalIsShown();
 
     holdNextFetch = true;
+    const pendingPost = appendForeignFixture(doc, quoteFixture);
+    const pendingId = tweetId(pendingPost);
     oldObserver.show(pendingPost);
     assert.ok(pendingSignal);
     assert.equal(pendingSignal.aborted, false);
@@ -806,12 +820,14 @@ test('start on a skipped route and stop remove listeners and discard pending cal
   assert.equal(h.frames.length, 1);
   assert.equal(h.microtasks.length, 1);
 
+  const fetchIdsBeforeStop = [...h.fetchIds];
+  assert.deepEqual(fetchIdsBeforeStop, [tweetId(article)]);
   h.controller.stop();
   const state = h.controller.getState();
   assert.equal(state.isEnabled, false);
   assert.deepEqual(
     removeWindowListener.mock.calls.map((call) => call.arguments[0]),
-    ['popstate', 'hashchange'],
+    ['popstate', 'hashchange', 'scroll'],
   );
   assert.deepEqual(
     removeNavigationListener.mock.calls.map((call) => call.arguments[0]),
@@ -832,5 +848,6 @@ test('start on a skipped route and stop remove listeners and discard pending cal
   assert.equal(h.intersections.length, 1);
   assert.equal(h.frames.length, 0);
   assert.deepEqual(h.controller.getState(), state);
-  assert.deepEqual(h.fetchIds, []);
+  assert.deepEqual(h.fetchIds, fetchIdsBeforeStop);
+  assert.equal(article.querySelector('[data-xat-root]'), null);
 });

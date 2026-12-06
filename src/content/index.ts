@@ -8,8 +8,10 @@ import {
 } from '../shared/cache.ts';
 import type { SourceFingerprint, TranslationCacheEntry, TranslationCacheStore } from '../shared/cache.ts';
 import type { Result, TranslatedPost } from '../shared/errors.ts';
-import { STORAGE_KEYS, getDefaultCacheStorageArea, readEnabled } from '../shared/storage.ts';
-import { extractFeedCandidate } from './extractor.ts';
+import { DEFAULT_BATCH_SIZE, STORAGE_KEYS, getDefaultCacheStorageArea, parseBatchSize, readBatchSize, readEnabled } from '../shared/storage.ts';
+import { BatchScheduler } from './batch-scheduler.ts';
+import type { StandbyItem, StandbyTarget } from './batch-scheduler.ts';
+import { extractFeedCandidate, extractTweetId } from './extractor.ts';
 import { extractCanonicalSourceText, extractPlainComparableText } from './format-guard.ts';
 import { SerialTranslationQueue } from './queue.ts';
 import {
@@ -28,6 +30,15 @@ export const MAX_MEMORY_CACHE_SIZE = 500;
 
 const ARTICLE_SELECTOR = 'article[data-testid="tweet"]';
 
+type ContentWindowLike = RouteWindowLike & { readonly scrollY?: number };
+
+interface CacheLookup {
+  tweetId: string;
+  source: SourceFingerprint;
+  targets: Set<HTMLElement>;
+  fromScan: boolean;
+}
+
 export interface StorageChangeListener {
   (changes: Record<string, { newValue?: unknown }>, areaName: string): void;
 }
@@ -36,10 +47,12 @@ export interface ContentControllerDeps {
   doc?: Document;
   getPathname?: () => string;
   getRouteKey?: () => string;
-  win?: RouteWindowLike;
+  win?: ContentWindowLike;
   scheduleMicrotask?: (callback: () => void) => void;
   translate?: (tweetId: string, signal: AbortSignal) => Promise<Result<TranslatedPost>>;
   readEnabledFn?: () => Promise<boolean>;
+  readBatchSizeFn?: () => Promise<number>;
+  initialBatchSize?: number;
   addStorageChangeListener?: (listener: StorageChangeListener) => void;
   scheduleFrame?: (callback: () => void) => void;
   createIntersectionObserver?: (
@@ -67,6 +80,10 @@ export interface ContentController {
     pendingTargetCount: number;
     currentRoute: string;
     generation: number;
+    readonly batchSize: number;
+    readonly currentBatchLimit: number;
+    readonly currentBatchUsed: number;
+    readonly standbyCount: number;
   };
 }
 
@@ -78,6 +95,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     (() => `${window.location.pathname}${window.location.search}`);
   const translateFn = deps.translate ?? ((tweetId, signal) => translateWithXNative(tweetId, signal));
   const readEnabledFn = deps.readEnabledFn ?? (() => readEnabled());
+  const readBatchSizeFn = deps.readBatchSizeFn ?? (() =>
+    typeof chrome !== 'undefined' && Boolean(chrome.storage?.local)
+      ? readBatchSize() : Promise.resolve(DEFAULT_BATCH_SIZE));
+  const routeWin = deps.win ?? getDefaultRouteWindow();
   const addStorageChangeListener =
     deps.addStorageChangeListener ??
     ((listener: StorageChangeListener) => {
@@ -101,7 +122,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       console.warn(message, context);
     });
   const maxMemoryCacheSize = Math.max(1, deps.maxMemoryCacheSize ?? MAX_MEMORY_CACHE_SIZE);
-  const maxPendingCacheLookups = Math.max(100, (deps.maxPendingQueue ?? 50) * 2);
+  let maxPendingCacheLookups = Math.max(100, (deps.maxPendingQueue ?? 50) * 2);
   const nowFn = deps.now ?? Date.now;
   const cacheTtlMs = deps.cacheTtlMs ?? CACHE_TTL_MS;
   const cacheArea = deps.persistentCache === undefined ? getDefaultCacheStorageArea() : null;
@@ -111,10 +132,16 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
   const memoryCache = new Map<string, TranslationCacheEntry>();
   const pendingTargets = new Map<string, Set<HTMLElement>>();
-  const pendingCacheLookups = new Map<string, Set<HTMLElement>>();
+  const pendingCacheLookups = new Map<string, CacheLookup>();
+  // Reserve posts queued behind an earlier scan so observer callbacks cannot overtake it.
+  const queuedScanLookups = new Map<string, CacheLookup>();
   let mountedCacheMeta = new WeakMap<HTMLElement, TranslationCacheEntry>();
+  let pendingMountFrames = new WeakSet<HTMLElement>();
   let observedArticles = new WeakSet<Element>();
   const queue = new SerialTranslationQueue(1, deps.maxPendingQueue ?? 50);
+  let configuredBatchSize = parseBatchSize(deps.initialBatchSize) ?? DEFAULT_BATCH_SIZE;
+  const scheduler = new BatchScheduler(configuredBatchSize, readScrollY());
+  syncQueueCapacity();
 
   let isEnabled = false;
   let intersectionObserver: IntersectionObserver | null = null;
@@ -122,6 +149,26 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   let routeObserver: RouteObserver | null = null;
   let currentRouteKey = '/';
   let pendingScanScheduled = false;
+  let scanCommitTail = Promise.resolve();
+  let scanCommitPending = false;
+
+  function readScrollY(): number | undefined {
+    const scrollY = deps.win ? deps.win.scrollY : typeof window === 'undefined' ? undefined : window.scrollY;
+    return typeof scrollY === 'number' && Number.isFinite(scrollY) ? scrollY : undefined;
+  }
+
+  function syncQueueCapacity(): void {
+    if (deps.maxPendingQueue !== undefined) return;
+    const nextCap = Math.max(50, configuredBatchSize, scheduler.currentBatchLimit, queue.pendingCount);
+    queue.setMaxPending(nextCap);
+    maxPendingCacheLookups = Math.max(100, nextCap > Number.MAX_SAFE_INTEGER / 2 ? Number.MAX_SAFE_INTEGER : nextCap * 2);
+  }
+
+  function applyBatchSize(batchSize: number): void {
+    configuredBatchSize = batchSize;
+    scheduler.setNextBatchSize(batchSize);
+    syncQueueCapacity();
+  }
 
   function isSkippedPage(routeKey = currentRouteKey): boolean {
     return isSkippedPathname(routeKey);
@@ -135,9 +182,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     );
   }
 
-  function warnCacheFailure(tweetId: string, operation: 'get' | 'set' | 'delete', err: unknown): void {
+  function warnCacheFailure(tweetId: string, operation: 'get' | 'set', err: unknown, batchCount = 1): void {
     const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
-    warnFn('[x-auto-translate] cache operation failed', { tweetId, operation, errorName });
+    const context = { tweetId, operation, errorName };
+    warnFn('[x-auto-translate] cache operation failed', batchCount === 1 ? context : { ...context, batchCount });
   }
 
   function canUseCachedEntry(entry: TranslationCacheEntry, source: SourceFingerprint): boolean {
@@ -196,9 +244,13 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   }
 
   function mountCachedTranslation(textEl: HTMLElement, cached: TranslationCacheEntry): void {
+    const scheduled = pendingMountFrames;
+    if (scheduled.has(textEl)) return;
+    scheduled.add(textEl);
     const runGeneration = queue.currentGeneration;
     const existingSibling = textEl.nextElementSibling;
     scheduleFrame(() => {
+      scheduled.delete(textEl);
       if (isCurrentRun(runGeneration) && textEl.isConnected && textEl.parentElement && textEl.nextElementSibling === existingSibling) {
         mountCacheEntry(textEl, cached);
       }
@@ -294,27 +346,74 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     })();
   }
 
-  async function lookupTranslation(
-    cache: TranslationCacheStore,
-    tweetId: string,
-    source: SourceFingerprint,
-    targets: Set<HTMLElement>,
-    generation: number,
-  ): Promise<void> {
-    let persisted: TranslationCacheEntry | null = null;
-    try {
-      persisted = await cache.get(tweetId, source);
-    } catch (err) {
-      warnCacheFailure(tweetId, 'get', err);
+  function mountCacheHit(tweetId: string, article: Element, textEl: HTMLElement, cached: TranslationCacheEntry): void {
+    scheduler.syncMemberArticle(tweetId, article);
+    mountCachedTranslation(textEl, cached);
+  }
+
+  function admitOrPark(tweetId: string, { article, textEl, source }: StandbyTarget): void {
+    if (!article.isConnected || !textEl.isConnected || !textEl.parentElement) return;
+    if (pendingTargets.has(tweetId)) {
+      scheduler.syncMemberArticle(tweetId, article);
+      enqueueTranslation(tweetId, textEl, source);
+      return;
     }
-    if (pendingCacheLookups.get(tweetId) !== targets) return;
+    const admission = scheduler.registerMiss(tweetId, article, textEl, source);
+    if (admission.openedNewBatch) syncQueueCapacity();
+    if (admission.action === 'admit') enqueueTranslation(tweetId, textEl, source);
+  }
+
+  function getCacheLookup(tweetId: string): CacheLookup | undefined {
+    return pendingCacheLookups.get(tweetId) ?? queuedScanLookups.get(tweetId);
+  }
+
+  function hasSettledRoot(tweetId: string, textEl: HTMLElement): boolean {
+    const root = textEl.nextElementSibling;
+    return root?.getAttribute('data-xat-root') === tweetId &&
+      (root.getAttribute('data-xat-state') === 'translated' || root.getAttribute('data-xat-state') === 'failed');
+  }
+
+  function tryAdmitStandby(item: StandbyItem): boolean {
+    syncQueueCapacity();
+    const { tweetId, targets } = item;
+    const alreadyPending = pendingTargets.has(tweetId);
+    const admittedTargets: StandbyTarget[] = [];
+    for (const { article, textEl } of targets) {
+      if (!article.isConnected || !textEl.isConnected || pendingMountFrames.has(textEl) || hasSettledRoot(tweetId, textEl)) continue;
+      const candidate = extractFeedCandidate(article);
+      if (candidate?.tweetId !== tweetId || candidate.textEl !== textEl) continue;
+      const source = fingerprintSource(textEl, candidate.isTruncated);
+      const cached = readMemoryCache(tweetId, source);
+      if (cached) {
+        mountCacheHit(tweetId, article, textEl, cached);
+        continue;
+      }
+      const lookup = getCacheLookup(tweetId);
+      if (lookup) {
+        lookup.targets.add(textEl);
+        continue;
+      }
+      const pending = pendingTargets.get(tweetId);
+      if (pending?.has(textEl)) continue;
+      enqueueTranslation(tweetId, textEl, source);
+      admittedTargets.push({ article, textEl, source });
+    }
+    item.targets = admittedTargets;
+    return !alreadyPending && admittedTargets.length > 0;
+  }
+
+  function checkBatchUnlock(): void {
+    if (!scheduler.isCurrentBatchFull() || !scheduler.shouldUnlock(false)) return;
+    if (scheduler.unlockNextBatch(tryAdmitStandby).openedNewBatch) syncQueueCapacity();
+  }
+
+  function commitLookup(lookup: CacheLookup, persisted: TranslationCacheEntry | null, generation: number): void {
+    const { tweetId, source, targets } = lookup;
+    if (!isCurrentRun(generation) || pendingCacheLookups.get(tweetId) !== lookup) return;
     pendingCacheLookups.delete(tweetId);
-    if (!isCurrentRun(generation)) return;
 
     for (const target of targets) {
-      if (!target.isConnected || !target.parentElement) continue;
-      const sibling = target.nextElementSibling;
-      if (sibling?.getAttribute('data-xat-root') === tweetId && sibling.getAttribute('data-xat-state') !== 'loading') continue;
+      if (!target.isConnected || !target.parentElement || pendingMountFrames.has(target) || hasSettledRoot(tweetId, target)) continue;
 
       const article = target.closest(ARTICLE_SELECTOR);
       if (!article) continue;
@@ -323,13 +422,45 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       const currentSource = fingerprintSource(target, candidate.isTruncated);
       if (persisted && canUseCachedEntry(persisted, currentSource)) {
         const cached = setMemoryCache(persisted);
-        mountCachedTranslation(target, cached);
+        mountCacheHit(tweetId, article, target, cached);
       } else if (source.sourceHash !== currentSource.sourceHash || source.sourceTruncated !== currentSource.sourceTruncated) {
         handleArticleVisible(article);
       } else {
-        enqueueTranslation(tweetId, target, currentSource);
+        const cached = readMemoryCache(tweetId, currentSource);
+        if (cached) mountCacheHit(tweetId, article, target, cached);
+        else admitOrPark(tweetId, { article, textEl: target, source: currentSource });
       }
     }
+  }
+
+  async function lookupTranslation(cache: TranslationCacheStore, lookup: CacheLookup, generation: number): Promise<void> {
+    const { tweetId, source } = lookup;
+    let persisted: TranslationCacheEntry | null = null;
+    try {
+      persisted = await cache.get(tweetId, source);
+    } catch (err) {
+      warnCacheFailure(tweetId, 'get', err);
+    }
+    if (pendingCacheLookups.get(tweetId) !== lookup) return;
+    commitLookup(lookup, persisted, generation);
+    if (isCurrentRun(generation)) checkBatchUnlock();
+  }
+
+  function startSingleLookup(cache: TranslationCacheStore, tweetId: string, textEl: HTMLElement, source: SourceFingerprint): void {
+    for (const [pendingId, lookup] of pendingCacheLookups) {
+      if (!lookup.fromScan && !pruneAndCheckConnected(pendingId, lookup.targets)) pendingCacheLookups.delete(pendingId);
+    }
+    if (pendingCacheLookups.size >= maxPendingCacheLookups) {
+      for (const [pendingId, lookup] of pendingCacheLookups) {
+        if (lookup.fromScan) continue;
+        lookup.targets.clear();
+        pendingCacheLookups.delete(pendingId);
+        break;
+      }
+    }
+    const lookup = { tweetId, source, targets: new Set([textEl]), fromScan: false };
+    pendingCacheLookups.set(tweetId, lookup);
+    void lookupTranslation(cache, lookup, queue.currentGeneration);
   }
 
   function handleArticleVisible(article: Element): void {
@@ -340,6 +471,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (!candidate) return;
 
     const { tweetId, textEl, isTruncated } = candidate;
+    scheduler.syncMemberArticle(tweetId, article);
+    if (pendingMountFrames.has(textEl)) return;
     const sibling = textEl.nextElementSibling;
     const targets = pendingTargets.get(tweetId);
     let mounted: TranslationCacheEntry | undefined;
@@ -366,33 +499,62 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
     const cached = readMemoryCache(tweetId, source);
     if (cached) {
-      mountCachedTranslation(textEl, cached);
+      mountCacheHit(tweetId, article, textEl, cached);
       return;
     }
     if (!persistentCache || targets) {
-      enqueueTranslation(tweetId, textEl, source);
+      admitOrPark(tweetId, { article, textEl, source });
+      checkBatchUnlock();
       return;
     }
 
-    for (const [pendingId, lookupTargets] of pendingCacheLookups) {
-      if (!pruneAndCheckConnected(pendingId, lookupTargets)) pendingCacheLookups.delete(pendingId);
-    }
-    const existingLookup = pendingCacheLookups.get(tweetId);
+    const existingLookup = getCacheLookup(tweetId);
     if (existingLookup) {
-      existingLookup.add(textEl);
+      existingLookup.targets.add(textEl);
       return;
     }
-    if (pendingCacheLookups.size >= maxPendingCacheLookups) {
-      const oldest = pendingCacheLookups.entries().next().value;
-      if (oldest) {
-        const [oldestId, oldestTargets] = oldest;
-        oldestTargets.clear();
-        pendingCacheLookups.delete(oldestId);
+    startSingleLookup(persistentCache, tweetId, textEl, source);
+  }
+
+  async function commitScan(cache: TranslationCacheStore, lookups: CacheLookup[], generation: number): Promise<void> {
+    let offset = 0;
+    while (offset < lookups.length && isCurrentRun(generation)) {
+      const chunk = lookups.slice(offset, offset + maxPendingCacheLookups);
+      offset += chunk.length;
+      for (const lookup of chunk) {
+        const { tweetId } = lookup;
+        queuedScanLookups.delete(tweetId);
+        pendingCacheLookups.set(tweetId, lookup);
       }
+
+      const requests = chunk.map(({ tweetId, source }) => ({ tweetId, source }));
+      let hits: Map<string, TranslationCacheEntry> | undefined;
+      try {
+        hits = await cache.getMany(requests);
+      } catch (err) {
+        warnCacheFailure(requests[0].tweetId, 'get', err, requests.length);
+      }
+      if (!isCurrentRun(generation)) return;
+      for (const lookup of chunk) {
+        commitLookup(lookup, hits?.get(lookup.tweetId) ?? null, generation);
+      }
+      if (isCurrentRun(generation)) checkBatchUnlock();
     }
-    const lookupTargets = new Set([textEl]);
-    pendingCacheLookups.set(tweetId, lookupTargets);
-    void lookupTranslation(persistentCache, tweetId, source, lookupTargets, queue.currentGeneration);
+  }
+
+  function scheduleScanCommit(cache: TranslationCacheStore, lookups: CacheLookup[]): void {
+    const generation = queue.currentGeneration;
+    const run = () => commitScan(cache, lookups, generation);
+    const commit = scanCommitPending ? scanCommitTail.then(run) : run();
+    scanCommitPending = true;
+    const finish = (): void => {
+      if (scanCommitTail === tail) scanCommitPending = false;
+    };
+    const tail = commit.then(finish, (err: unknown) => {
+      finish();
+      warnCacheFailure(lookups[0].tweetId, 'get', err, lookups.length);
+    });
+    scanCommitTail = tail;
   }
 
   function scanArticles(): void {
@@ -400,13 +562,46 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (!isEnabled || isSkippedPage() || !intersectionObserver) {
       return;
     }
-    const articles = doc.querySelectorAll(ARTICLE_SELECTOR);
-    for (const article of articles) {
-      if (!observedArticles.has(article)) {
-        observedArticles.add(article);
-        intersectionObserver.observe(article);
+    const candidates = new Map<string, StandbyTarget[]>();
+    for (const article of doc.querySelectorAll(ARTICLE_SELECTOR)) {
+      if (observedArticles.has(article)) continue;
+      observedArticles.add(article);
+      intersectionObserver.observe(article);
+      const candidate = extractFeedCandidate(article);
+      if (!candidate) continue;
+      const { tweetId, textEl, isTruncated } = candidate;
+      scheduler.syncMemberArticle(tweetId, article);
+      if (hasSettledRoot(tweetId, textEl) || pendingTargets.get(tweetId)?.has(textEl) || pendingMountFrames.has(textEl)) continue;
+
+      const target = { article, textEl, source: fingerprintSource(textEl, isTruncated) };
+      const group = candidates.get(tweetId);
+      if (group) group.push(target);
+      else candidates.set(tweetId, [target]);
+    }
+
+    const newLookups: CacheLookup[] = [];
+    for (const [tweetId, targets] of candidates) {
+      for (const target of targets) {
+        const { article, textEl, source } = target;
+        const cached = readMemoryCache(tweetId, source);
+        if (cached) {
+          mountCacheHit(tweetId, article, textEl, cached);
+        } else if (!persistentCache || pendingTargets.has(tweetId)) {
+          admitOrPark(tweetId, target);
+        } else {
+          const existing = getCacheLookup(tweetId);
+          if (existing) {
+            existing.targets.add(textEl);
+          } else {
+            const lookup = { tweetId, source, targets: new Set([textEl]), fromScan: true };
+            queuedScanLookups.set(tweetId, lookup);
+            newLookups.push(lookup);
+          }
+        }
       }
     }
+    if (persistentCache && newLookups.length > 0) scheduleScanCommit(persistentCache, newLookups);
+    checkBatchUnlock();
   }
 
   function scheduleScan(): void {
@@ -435,10 +630,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     intersectionObserver = createIntersectionObserver(
       (entries) => {
         routeObserver?.checkNow();
+        if (!isEnabled || isSkippedPage() || observerGeneration !== queue.currentGeneration) return;
+        if (scheduler.handleIntersectionChanges(entries, tryAdmitStandby).openedNewBatch) syncQueueCapacity();
         for (const entry of entries) {
-          if (entry.isIntersecting && observerGeneration === queue.currentGeneration) {
-            handleArticleVisible(entry.target);
-          }
+          if (!entry.isIntersecting || scheduler.isStandbyArticle(entry.target)) continue;
+          const tweetId = extractTweetId(entry.target);
+          if (tweetId === null) continue;
+          scheduler.syncMemberArticle(tweetId, entry.target);
+          if (!pendingTargets.has(tweetId) && !getCacheLookup(tweetId)) handleArticleVisible(entry.target);
         }
       },
       { rootMargin: '120px 0px' },
@@ -461,10 +660,20 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       targets.clear();
     }
     pendingTargets.clear();
-    for (const targets of pendingCacheLookups.values()) targets.clear();
+    for (const { targets } of pendingCacheLookups.values()) targets.clear();
     pendingCacheLookups.clear();
+    for (const { targets } of queuedScanLookups.values()) targets.clear();
+    queuedScanLookups.clear();
+    pendingMountFrames = new WeakSet();
     pendingScanScheduled = false;
     clearAllLoadingStates(doc);
+  }
+
+  function resetBatches(): void {
+    scheduler.reset(readScrollY());
+    scanCommitTail = Promise.resolve();
+    scanCommitPending = false;
+    syncQueueCapacity();
   }
 
   function handleRouteChange(nextRouteKey: string, prevRouteKey: string): void {
@@ -475,6 +684,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
 
     cancelPendingTranslations();
+    resetBatches();
     const willSkip = isSkippedPage(nextRouteKey);
     detachIntersectionObserver(wasSkipped && !willSkip);
     if (willSkip) {
@@ -484,19 +694,27 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     attachIntersectionObserver();
   }
 
+  function onScroll(): void {
+    routeObserver?.checkNow();
+    if (!isEnabled || isSkippedPage()) return;
+    if (scheduler.handleScroll(readScrollY(), tryAdmitStandby).openedNewBatch) syncQueueCapacity();
+  }
+
   function start(): void {
     if (isEnabled) {
       return;
     }
     isEnabled = true;
+    scheduler.reset(readScrollY());
     routeObserver = createRouteObserver({
       getRouteKey,
       onRouteChange: handleRouteChange,
-      win: deps.win ?? getDefaultRouteWindow(),
+      win: routeWin,
       doc,
       scheduleMicrotask: deps.scheduleMicrotask,
     });
     currentRouteKey = routeObserver.getCurrentRouteKey();
+    routeWin?.addEventListener('scroll', onScroll, { passive: true });
     mutationObserver = createMutationObserver(() => {
       routeObserver?.checkNow();
       if (!isSkippedPage()) {
@@ -513,28 +731,48 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
   function stop(): void {
     isEnabled = false;
-    routeObserver?.disconnect();
+    if (routeObserver) {
+      routeObserver.disconnect();
+      routeWin?.removeEventListener('scroll', onScroll);
+    }
     routeObserver = null;
     detachIntersectionObserver(true);
     mutationObserver?.disconnect();
     mutationObserver = null;
     cancelPendingTranslations();
+    resetBatches();
     mountedCacheMeta = new WeakMap<HTMLElement, TranslationCacheEntry>();
     restoreAllTranslations(doc);
   }
 
+  async function readInitialBatchSize(): Promise<number> {
+    try {
+      return parseBatchSize(await readBatchSizeFn()) ?? DEFAULT_BATCH_SIZE;
+    } catch (err) {
+      const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
+      warnFn('[x-auto-translate] batch size read failed', { errorName });
+      return DEFAULT_BATCH_SIZE;
+    }
+  }
+
   async function bootstrap(): Promise<void> {
-    let hasStorageUpdate = false;
+    let hasEnabledUpdate = false;
+    let hasBatchSizeUpdate = false;
 
     addStorageChangeListener((changes, areaName) => {
       if (areaName !== 'local') {
         return;
       }
+      const batchSize = changes[STORAGE_KEYS.BATCH_SIZE]?.newValue;
+      if (typeof batchSize === 'number' && parseBatchSize(batchSize) !== null) {
+        hasBatchSizeUpdate = true;
+        applyBatchSize(batchSize);
+      }
       const enabledChange = changes[STORAGE_KEYS.ENABLED];
       if (!enabledChange || typeof enabledChange.newValue !== 'boolean') {
         return;
       }
-      hasStorageUpdate = true;
+      hasEnabledUpdate = true;
       if (enabledChange.newValue) {
         start();
       } else {
@@ -542,8 +780,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       }
     });
 
-    const initialEnabled = await readEnabledFn();
-    if (!hasStorageUpdate && initialEnabled) {
+    const enabledPromise = readEnabledFn();
+    const batchSizePromise = readInitialBatchSize().then((initialBatchSize) => {
+      if (!hasBatchSizeUpdate) applyBatchSize(initialBatchSize);
+      return initialBatchSize;
+    });
+    const [initialEnabled, initialBatchSize] = await Promise.all([enabledPromise, batchSizePromise]);
+    if (!hasBatchSizeUpdate) applyBatchSize(initialBatchSize);
+    if (!hasEnabledUpdate && initialEnabled) {
       start();
     }
   }
@@ -554,13 +798,20 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     stop,
     checkRouteChange: () => routeObserver?.checkNow() ?? false,
     handleArticleVisible,
-    getState: () => ({
-      isEnabled,
-      cacheSize: memoryCache.size,
-      pendingTargetCount: pendingTargets.size,
-      currentRoute: currentRouteKey,
-      generation: queue.currentGeneration,
-    }),
+    getState: () => {
+      const { batchSize, currentBatchLimit, currentBatchUsed, standbyCount } = scheduler.getSnapshot();
+      return {
+        isEnabled,
+        cacheSize: memoryCache.size,
+        pendingTargetCount: pendingTargets.size,
+        currentRoute: currentRouteKey,
+        generation: queue.currentGeneration,
+        batchSize,
+        currentBatchLimit,
+        currentBatchUsed,
+        standbyCount,
+      };
+    },
   };
 }
 
