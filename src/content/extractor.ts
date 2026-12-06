@@ -2,6 +2,7 @@ export interface FeedCandidate {
   tweetId: string;
   textEl: HTMLElement;
   rawText: string;
+  isTruncated: boolean;
 }
 
 const URL_REGEX = /https?:\/\/\S+|(?:www\.)\S+/gi;
@@ -95,6 +96,13 @@ export function isInsideQuoteOrCard(article: Element, element: Element): boolean
   );
 }
 
+export function isTruncatedFoldedArticle(article: Element): boolean {
+  for (const marker of article.querySelectorAll('[data-testid="tweet-text-show-more-link"]')) {
+    if (!isInsideQuoteOrCard(article, marker)) return true;
+  }
+  return false;
+}
+
 export function extractAnalyzableText(textEl: Element): string {
   const parts: string[] = [];
 
@@ -180,5 +188,6 @@ export function extractFeedCandidate(article: Element): FeedCandidate | null {
     tweetId,
     textEl: outerTextEl,
     rawText,
+    isTruncated: isTruncatedFoldedArticle(article),
   };
 }

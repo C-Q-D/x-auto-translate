@@ -120,6 +120,48 @@ function visibleAnchorText(anchor: Element): string {
   return read(anchor).trim();
 }
 
+function readSourceText(originalTextEl: HTMLElement, includeHref: boolean): string {
+  const parts: string[] = [];
+
+  function visit(node: Node, insideAnchor = false): void {
+    if (node.nodeType === 3) {
+      parts.push((node.nodeValue ?? '').replace(/\r\n/g, '\n'));
+      return;
+    }
+    if (node.nodeType !== 1) return;
+
+    const element = node as Element;
+    const isAnchor = element.localName === 'a';
+    if ((insideAnchor || isAnchor) && element.getAttribute('aria-hidden') === 'true') return;
+    if (element.localName === 'br') {
+      parts.push('\n');
+      return;
+    }
+    if (element.localName === 'img') {
+      const alt = element.getAttribute('alt') ?? '';
+      if (alt.trim() && sanitizeImageSrc(element.getAttribute('src') ?? '')) parts.push(alt);
+      return;
+    }
+
+    for (const child of element.childNodes) visit(child, insideAnchor || isAnchor);
+    if (isAnchor && includeHref) {
+      const safe = sanitizeHref(element.getAttribute('href') ?? '');
+      if (safe) parts.push(`[href:${safe.href}]`);
+    }
+  }
+
+  visit(originalTextEl);
+  return parts.join('').trim();
+}
+
+export function extractCanonicalSourceText(originalTextEl: HTMLElement): string {
+  return readSourceText(originalTextEl, true);
+}
+
+export function extractPlainComparableText(originalTextEl: HTMLElement): string {
+  return readSourceText(originalTextEl, false).replace(/\s+/gu, ' ').replace(/(?:…|\.\.\.)+$/u, '').trim();
+}
+
 export function extractOriginalAnchors(originalTextEl: HTMLElement): OriginalAnchor[] {
   const anchors: OriginalAnchor[] = [];
   for (const anchor of originalTextEl.querySelectorAll('a[href]')) {

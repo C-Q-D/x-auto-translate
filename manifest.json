@@ -3,7 +3,7 @@
   "name": "X Auto Translate",
   "version": "0.1.0",
   "description": "X（Twitter）网页端无感中文阅读助手",
-  "permissions": ["storage"],
+  "permissions": ["storage", "alarms"],
   "host_permissions": [
     "https://x.com/*",
     "https://twitter.com/*",

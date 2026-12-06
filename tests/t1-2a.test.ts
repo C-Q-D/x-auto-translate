@@ -39,7 +39,7 @@ test('manifest.json enforces MV3 minimal permissions and valid popup/build targe
   };
 
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['storage']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms']);
   assert.deepEqual(manifest.host_permissions, [
     'https://x.com/*',
     'https://twitter.com/*',

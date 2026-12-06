@@ -1,6 +1,16 @@
+import {
+  CACHE_SCHEMA_VERSION,
+  CACHE_TTL_MS,
+  buildSourceFingerprint,
+  createPersistentTranslationCache,
+  isEntryExpired,
+  isSourceCompatible,
+} from '../shared/cache.ts';
+import type { SourceFingerprint, TranslationCacheEntry, TranslationCacheStore } from '../shared/cache.ts';
 import type { Result, TranslatedPost } from '../shared/errors.ts';
-import { STORAGE_KEYS, readEnabled } from '../shared/storage.ts';
+import { STORAGE_KEYS, getDefaultCacheStorageArea, readEnabled } from '../shared/storage.ts';
 import { extractFeedCandidate } from './extractor.ts';
+import { extractCanonicalSourceText, extractPlainComparableText } from './format-guard.ts';
 import { SerialTranslationQueue } from './queue.ts';
 import {
   clearAllLoadingStates,
@@ -15,6 +25,8 @@ import type { RouteObserver, RouteWindowLike } from './route-observer.ts';
 import { translateWithXNative } from './x-native-adapter.ts';
 
 export const MAX_MEMORY_CACHE_SIZE = 500;
+
+const ARTICLE_SELECTOR = 'article[data-testid="tweet"]';
 
 export interface StorageChangeListener {
   (changes: Record<string, { newValue?: unknown }>, areaName: string): void;
@@ -38,6 +50,9 @@ export interface ContentControllerDeps {
   warn?: (message: string, context: Record<string, unknown>) => void;
   maxMemoryCacheSize?: number;
   maxPendingQueue?: number;
+  persistentCache?: TranslationCacheStore | null;
+  now?: () => number;
+  cacheTtlMs?: number;
 }
 
 export interface ContentController {
@@ -86,9 +101,16 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       console.warn(message, context);
     });
   const maxMemoryCacheSize = Math.max(1, deps.maxMemoryCacheSize ?? MAX_MEMORY_CACHE_SIZE);
+  const nowFn = deps.now ?? Date.now;
+  const cacheTtlMs = deps.cacheTtlMs ?? CACHE_TTL_MS;
+  const cacheArea = deps.persistentCache === undefined ? getDefaultCacheStorageArea() : null;
+  const persistentCache = deps.persistentCache === undefined
+    ? (cacheArea ? createPersistentTranslationCache({ area: cacheArea, now: nowFn, ttlMs: cacheTtlMs }) : null)
+    : deps.persistentCache;
 
-  const memoryCache = new Map<string, TranslatedPost>();
+  const memoryCache = new Map<string, TranslationCacheEntry>();
   const pendingTargets = new Map<string, Set<HTMLElement>>();
+  const pendingCacheLookups = new Map<string, Set<HTMLElement>>();
   let observedArticles = new WeakSet<Element>();
   const queue = new SerialTranslationQueue(1, deps.maxPendingQueue ?? 50);
 
@@ -103,11 +125,40 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     return isSkippedPathname(routeKey);
   }
 
-  function setMemoryCache(tweetId: string, post: TranslatedPost): void {
-    if (memoryCache.has(tweetId)) {
-      memoryCache.delete(tweetId);
+  function fingerprintSource(textEl: HTMLElement, isTruncated: boolean): SourceFingerprint {
+    return buildSourceFingerprint(
+      extractCanonicalSourceText(textEl),
+      extractPlainComparableText(textEl),
+      isTruncated,
+    );
+  }
+
+  function warnCacheFailure(tweetId: string, operation: 'get' | 'set' | 'delete'): void {
+    warnFn('[x-auto-translate] cache operation failed', { tweetId, operation });
+  }
+
+  function canUseCachedEntry(entry: TranslationCacheEntry, source: SourceFingerprint): boolean {
+    return !isEntryExpired(entry, nowFn(), cacheTtlMs) && isSourceCompatible(entry, source);
+  }
+
+  function readMemoryCache(tweetId: string, source: SourceFingerprint): TranslationCacheEntry | null {
+    const entry = memoryCache.get(tweetId);
+    if (!entry) return null;
+    if (canUseCachedEntry(entry, source)) return entry;
+
+    memoryCache.delete(tweetId);
+    void persistentCache?.delete(tweetId).catch(() => warnCacheFailure(tweetId, 'delete'));
+    return null;
+  }
+
+  function setMemoryCache(entry: TranslationCacheEntry): TranslationCacheEntry {
+    const { tweetId } = entry;
+    const existing = memoryCache.get(tweetId);
+    if (existing?.tier === 'llm' && entry.tier === 'free' && canUseCachedEntry(existing, entry)) {
+      return existing;
     }
-    memoryCache.set(tweetId, post);
+    memoryCache.delete(tweetId);
+    memoryCache.set(tweetId, entry);
     while (memoryCache.size > maxMemoryCacheSize) {
       const oldestKey = memoryCache.keys().next().value;
       if (oldestKey === undefined) {
@@ -115,6 +166,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       }
       memoryCache.delete(oldestKey);
     }
+    return entry;
   }
 
   function pruneAndCheckConnected(tweetId: string, targets: Set<HTMLElement>): boolean {
@@ -152,15 +204,19 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
     const sibling = textEl.nextElementSibling;
     if (sibling?.getAttribute('data-xat-root') !== tweetId || sibling.getAttribute('data-xat-state') !== 'failed') return;
-    const cached = memoryCache.get(tweetId);
+    const article = textEl.closest(ARTICLE_SELECTOR);
+    const candidate = article && extractFeedCandidate(article);
+    if (candidate?.tweetId !== tweetId || candidate.textEl !== textEl) return;
+    const source = fingerprintSource(textEl, candidate.isTruncated);
+    const cached = readMemoryCache(tweetId, source);
     if (cached) {
-      mountCachedTranslation(textEl, cached);
+      mountCachedTranslation(textEl, cached.translated);
     } else {
-      enqueueTranslation(tweetId, textEl);
+      enqueueTranslation(tweetId, textEl, source);
     }
   }
 
-  function enqueueTranslation(tweetId: string, textEl: HTMLElement): void {
+  function enqueueTranslation(tweetId: string, textEl: HTMLElement, source: SourceFingerprint): void {
     if (!textEl.isConnected || !textEl.parentElement) return;
     const existingTargets = pendingTargets.get(tweetId);
     if (existingTargets) {
@@ -194,8 +250,17 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         clearTargets();
         return;
       }
+      let translated: TranslatedPost | undefined;
       if (result.ok) {
-        setMemoryCache(tweetId, result.data);
+        const nowMs = nowFn();
+        const entry = { tweetId, ...source, tier: 'free', provider: 'x-native', translated: result.data } as const;
+        translated = setMemoryCache({
+          ...entry,
+          schemaVersion: CACHE_SCHEMA_VERSION,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        }).translated;
+        void persistentCache?.set(entry).catch(() => warnCacheFailure(tweetId, 'set'));
       } else {
         const context: Record<string, unknown> = { tweetId, code: result.error.code };
         if (result.error.httpStatus !== undefined) context.httpStatus = result.error.httpStatus;
@@ -210,7 +275,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
             const sibling = targetEl.nextElementSibling;
             if (sibling?.getAttribute('data-xat-root') !== tweetId || sibling.getAttribute('data-xat-state') !== 'loading') continue;
             if (result.ok) {
-              mountTranslation(targetEl, result.data);
+              mountTranslation(targetEl, translated ?? result.data);
             } else {
               mountErrorState(targetEl, tweetId, result.error, () => retryTweet(tweetId, targetEl));
             }
@@ -222,6 +287,44 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     })();
   }
 
+  async function lookupTranslation(
+    cache: TranslationCacheStore,
+    tweetId: string,
+    source: SourceFingerprint,
+    targets: Set<HTMLElement>,
+    generation: number,
+  ): Promise<void> {
+    let persisted: TranslationCacheEntry | null = null;
+    try {
+      persisted = await cache.get(tweetId, source);
+    } catch {
+      warnCacheFailure(tweetId, 'get');
+    }
+    if (pendingCacheLookups.get(tweetId) !== targets) return;
+    pendingCacheLookups.delete(tweetId);
+    if (!isCurrentRun(generation)) return;
+
+    for (const target of targets) {
+      if (!target.isConnected || !target.parentElement) continue;
+      const sibling = target.nextElementSibling;
+      if (sibling?.getAttribute('data-xat-root') === tweetId && sibling.getAttribute('data-xat-state') !== 'loading') continue;
+
+      const article = target.closest(ARTICLE_SELECTOR);
+      if (!article) continue;
+      const candidate = extractFeedCandidate(article);
+      if (candidate?.tweetId !== tweetId || candidate.textEl !== target) continue;
+      const currentSource = fingerprintSource(target, candidate.isTruncated);
+      if (persisted && canUseCachedEntry(persisted, currentSource)) {
+        const cached = setMemoryCache(persisted);
+        mountCachedTranslation(target, cached.translated);
+      } else if (source.sourceHash !== currentSource.sourceHash || source.sourceTruncated !== currentSource.sourceTruncated) {
+        handleArticleVisible(article);
+      } else {
+        enqueueTranslation(tweetId, target, currentSource);
+      }
+    }
+  }
+
   function handleArticleVisible(article: Element): void {
     routeObserver?.checkNow();
     if (!isEnabled || isSkippedPage()) return;
@@ -229,26 +332,35 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const candidate = extractFeedCandidate(article);
     if (!candidate) return;
 
-    const { tweetId, textEl } = candidate;
+    const { tweetId, textEl, isTruncated } = candidate;
     const sibling = textEl.nextElementSibling;
+    const targets = pendingTargets.get(tweetId);
     if (sibling?.getAttribute('data-xat-root') === tweetId) {
       if (sibling.getAttribute('data-xat-state') !== 'loading') return;
-      const targets = pendingTargets.get(tweetId);
       if (targets?.has(textEl)) return;
       // A cloned article can carry the loading marker without being a request target.
-      if (targets) {
-        enqueueTranslation(tweetId, textEl);
-        return;
-      }
-      clearLoadingState(textEl);
+      if (!targets) clearLoadingState(textEl);
     }
 
-    const cached = memoryCache.get(tweetId);
+    const source = fingerprintSource(textEl, isTruncated);
+    const cached = readMemoryCache(tweetId, source);
     if (cached) {
-      mountCachedTranslation(textEl, cached);
-    } else {
-      enqueueTranslation(tweetId, textEl);
+      mountCachedTranslation(textEl, cached.translated);
+      return;
     }
+    if (!persistentCache || targets) {
+      enqueueTranslation(tweetId, textEl, source);
+      return;
+    }
+
+    const existingLookup = pendingCacheLookups.get(tweetId);
+    if (existingLookup) {
+      existingLookup.add(textEl);
+      return;
+    }
+    const lookupTargets = new Set([textEl]);
+    pendingCacheLookups.set(tweetId, lookupTargets);
+    void lookupTranslation(persistentCache, tweetId, source, lookupTargets, queue.currentGeneration);
   }
 
   function scanArticles(): void {
@@ -256,7 +368,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (!isEnabled || isSkippedPage() || !intersectionObserver) {
       return;
     }
-    const articles = doc.querySelectorAll('article[data-testid="tweet"]');
+    const articles = doc.querySelectorAll(ARTICLE_SELECTOR);
     for (const article of articles) {
       if (!observedArticles.has(article)) {
         observedArticles.add(article);
@@ -317,6 +429,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       targets.clear();
     }
     pendingTargets.clear();
+    pendingCacheLookups.clear();
     pendingScanScheduled = false;
     clearAllLoadingStates(doc);
   }

@@ -9,6 +9,26 @@ export interface StorageAreaLike {
   set(items: Record<string, unknown>): Promise<void>;
 }
 
+export interface CacheStorageAreaLike {
+  get(keys?: string | string[] | null): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+  remove(keys: string | string[]): Promise<void>;
+  getKeys?: () => Promise<string[]>;
+}
+
+export function getDefaultCacheStorageArea(): CacheStorageAreaLike | null {
+  const local = typeof chrome === 'undefined' ? undefined : chrome.storage?.local;
+  if (!local) return null;
+
+  const area: CacheStorageAreaLike = {
+    get: (keys) => local.get(keys),
+    set: (items) => local.set(items),
+    remove: (keys) => local.remove(keys),
+  };
+  if (typeof local.getKeys === 'function') area.getKeys = () => local.getKeys();
+  return area;
+}
+
 function getDefaultStorageArea(): StorageAreaLike {
   return chrome.storage.local;
 }
