@@ -256,7 +256,7 @@ export class BatchScheduler {
     if (this.batchNumber === 1 && !this.hasScrolledSinceReset &&
       (tailStart === 0 || this.batchLimit <= 4 || (first && this.currentlyIntersecting.has(first)))) return false;
 
-    return (this.hasScrolledSinceReset && freshStandby) || (fromScrollEvent ? visibleTail : freshTail);
+    return (this.hasScrolledSinceReset && freshStandby) || (fromScrollEvent ? visibleTail || visibleStandby : freshTail);
   }
 
   takeStandby(limit: number): StandbyItem[] {

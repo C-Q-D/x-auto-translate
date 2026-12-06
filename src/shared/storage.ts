@@ -5,7 +5,8 @@ export const STORAGE_KEYS = {
 
 export const DEFAULT_ENABLED = true;
 export const DEFAULT_BATCH_SIZE = 20;
-export const DEFAULT_STORAGE_READ_TIMEOUT_MS = 3_000;
+const DEFAULT_STORAGE_TIMEOUT_MS = 3_000;
+export const DEFAULT_STORAGE_READ_TIMEOUT_MS = DEFAULT_STORAGE_TIMEOUT_MS;
 
 export interface StorageAreaLike {
   get(keys: string | string[]): Promise<Record<string, unknown>>;
@@ -36,24 +37,40 @@ function getDefaultStorageArea(): StorageAreaLike {
   return chrome.storage.local;
 }
 
-export async function readStorage(
-  area: StorageAreaLike,
-  keys: string | string[],
-  timeoutMs = DEFAULT_STORAGE_READ_TIMEOUT_MS,
-): Promise<Record<string, unknown>> {
+async function withTimeout<T>(
+  operation: () => Promise<T>,
+  kind: 'read' | 'write',
+  timeoutMs: number,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        const error = new Error('Settings storage read timed out');
+        const error = new Error(`Settings storage ${kind} timed out`);
         error.name = 'TimeoutError';
         reject(error);
       }, timeoutMs);
     });
-    return await Promise.race([area.get(keys), timeout]);
+    return await Promise.race([operation(), timeout]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function readStorage(
+  area: StorageAreaLike,
+  keys: string | string[],
+  timeoutMs = DEFAULT_STORAGE_TIMEOUT_MS,
+): Promise<Record<string, unknown>> {
+  return withTimeout(() => area.get(keys), 'read', timeoutMs);
+}
+
+export function writeStorage(
+  area: StorageAreaLike,
+  items: Record<string, unknown>,
+  timeoutMs = DEFAULT_STORAGE_TIMEOUT_MS,
+): Promise<void> {
+  return withTimeout(() => area.set(items), 'write', timeoutMs);
 }
 
 export async function readEnabled(
@@ -68,8 +85,9 @@ export async function readEnabled(
 export async function writeEnabled(
   enabled: boolean,
   area: StorageAreaLike = getDefaultStorageArea(),
+  timeoutMs = DEFAULT_STORAGE_TIMEOUT_MS,
 ): Promise<void> {
-  await area.set({ [STORAGE_KEYS.ENABLED]: enabled });
+  await writeStorage(area, { [STORAGE_KEYS.ENABLED]: enabled }, timeoutMs);
 }
 
 export function parseBatchSize(raw: unknown): number | null {
@@ -92,8 +110,9 @@ export async function readBatchSize(
 export async function writeBatchSize(
   batchSize: number,
   area: StorageAreaLike = getDefaultStorageArea(),
+  timeoutMs = DEFAULT_STORAGE_TIMEOUT_MS,
 ): Promise<void> {
   const parsed = typeof batchSize === 'number' ? parseBatchSize(batchSize) : null;
   if (parsed === null) throw new RangeError('Batch size must be a positive safe integer');
-  await area.set({ [STORAGE_KEYS.BATCH_SIZE]: parsed });
+  await writeStorage(area, { [STORAGE_KEYS.BATCH_SIZE]: parsed }, timeoutMs);
 }

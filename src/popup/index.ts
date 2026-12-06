@@ -150,7 +150,7 @@ async function loadInitialEnabled(
       return { ok: true, value: stored };
     }
   } catch {
-    // Both background and local read failed; expose explicit error state.
+    return { ok: false, fallback: DEFAULT_ENABLED };
   }
   return { ok: false, fallback: DEFAULT_ENABLED };
 }
@@ -173,7 +173,7 @@ async function loadInitialBatchSize(
       return { ok: true, value: parsed };
     }
   } catch {
-    // Both background and local read failed; expose explicit error state.
+    return { ok: false, fallback: DEFAULT_BATCH_SIZE };
   }
   return { ok: false, fallback: DEFAULT_BATCH_SIZE };
 }
@@ -232,6 +232,7 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
   }
 
   let saveSeq = 0;
+  let latestValidSaveSeq = 0;
   let latestCommittedSeq = 0;
   let latestFallbackWriteSeq = 0;
   let pendingWriteCount = 0;
@@ -239,14 +240,17 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
   let saveErrorActive = false;
   let fallbackWriteChain: Promise<void> = Promise.resolve();
 
-  const enqueueFallbackWrite = (seq: number, batchSize: number): Promise<boolean> => {
-    const run = fallbackWriteChain.then(async (): Promise<boolean> => {
-      if (seq <= latestCommittedSeq || seq < latestFallbackWriteSeq) {
-        return false;
+  const enqueueFallbackWrite = (seq: number, batchSize: number): Promise<'saved' | 'stale'> => {
+    if (seq < latestValidSaveSeq || seq <= latestCommittedSeq) {
+      return Promise.resolve('stale');
+    }
+    const run = fallbackWriteChain.then(async (): Promise<'saved' | 'stale'> => {
+      if (seq < latestValidSaveSeq || seq <= latestCommittedSeq || seq < latestFallbackWriteSeq) {
+        return 'stale';
       }
       latestFallbackWriteSeq = seq;
       await writeBatchSizeFn(batchSize);
-      return true;
+      return 'saved';
     });
     fallbackWriteChain = run.then(() => undefined, () => undefined);
     return run;
@@ -277,6 +281,7 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
       return;
     }
 
+    latestValidSaveSeq = seq;
     setBatchFeedback(batchInput, batchFeedback, false, '保存中…');
     pendingWriteCount += 1;
 
@@ -288,21 +293,25 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
     }
 
     void (async (): Promise<void> => {
-      let saved = false;
+      let outcome: 'saved' | 'stale' | 'failed' = 'failed';
       try {
         const resp = await sendPromise;
         if (resp == null) {
-          saved = await enqueueFallbackWrite(seq, parsed);
+          outcome = await enqueueFallbackWrite(seq, parsed);
         } else if (resp.ok) {
-          saved = true;
+          outcome = 'saved';
         }
       } catch {
-        saved = false;
+        outcome = 'failed';
       } finally {
         pendingWriteCount -= 1;
       }
 
-      if (saved) {
+      if (outcome === 'stale') {
+        return;
+      }
+
+      if (outcome === 'saved') {
         if (seq > latestCommittedSeq) {
           latestCommittedSeq = seq;
           lastValidBatchSize = parsed;

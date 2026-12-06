@@ -163,8 +163,12 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const batchLimit = scheduler.currentBatchLimit;
     const pendingAndNextBatch = Math.min(Number.MAX_SAFE_INTEGER, queue.pendingCount + batchLimit);
     const nextCap = Math.max(50, configuredBatchSize, batchLimit, pendingAndNextBatch);
+    setQueueCapacity(nextCap);
+  }
+
+  function setQueueCapacity(nextCap: number): void {
     queue.setMaxPending(nextCap);
-    maxPendingCacheLookups = Math.max(100, nextCap > Number.MAX_SAFE_INTEGER / 2 ? Number.MAX_SAFE_INTEGER : nextCap * 2);
+    maxPendingCacheLookups = Math.max(100, Math.min(Number.MAX_SAFE_INTEGER, queue.currentMaxPending * 2));
   }
 
   function applyBatchSize(batchSize: number): void {
@@ -274,6 +278,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (cached) {
       mountCachedTranslation(textEl, cached);
     } else {
+      if (deps.maxPendingQueue === undefined) {
+        const pendingWithRetry = Math.min(Number.MAX_SAFE_INTEGER, queue.pendingCount + 1);
+        setQueueCapacity(Math.max(queue.currentMaxPending, pendingWithRetry));
+      }
       enqueueTranslation(tweetId, textEl, source);
     }
   }

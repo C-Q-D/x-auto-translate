@@ -15,6 +15,7 @@ import {
   readStorage,
   writeBatchSize,
   writeEnabled,
+  writeStorage,
 } from '../shared/storage.ts';
 import type { StorageAreaLike } from '../shared/storage.ts';
 
@@ -68,7 +69,7 @@ export async function initializeDefaultState(storageArea: StorageAreaLike = chro
     if (typeof batchSize !== 'number' || parseBatchSize(batchSize) === null) {
       defaults[STORAGE_KEYS.BATCH_SIZE] = DEFAULT_BATCH_SIZE;
     }
-    if (Object.keys(defaults).length > 0) await storageArea.set(defaults);
+    if (Object.keys(defaults).length > 0) await writeStorage(storageArea, defaults);
   });
 }
 

@@ -1094,6 +1094,99 @@ for (const turnOff of [false, true]) {
   });
 }
 
+test('first-batch scroll releases visible standby suppressed while the initial cache read was in flight', async (t) => {
+  const { area, reads } = testStorage();
+  const releaseInitialRead = deferred<void>();
+  const get = area.get;
+  area.get = async (keys) => {
+    const records = await get(keys);
+    if (Array.isArray(keys) && reads.filter(Array.isArray).length === 1) await releaseInitialRead.promise;
+    return records;
+  };
+  const h = createHarness({ persistentCache: createPersistentTranslationCache({ area, now }) });
+  t.after(h.controller.stop);
+  const posts = h.append(25);
+  const tail = posts.slice(16, 20);
+  h.controller.start();
+  h.scroll(400);
+  h.intersection([posts[22]], tail);
+  await h.render();
+  assert.deepEqual(h.calls, []);
+  assert.ok(tail.every((article) => article.isConnected));
+
+  releaseInitialRead.resolve();
+  await h.render();
+  assert.deepEqual(h.calls, ids(posts.slice(0, 20)));
+  assert.equal(h.controller.getState().standbyCount, 5);
+  h.scroll(400);
+  h.scroll(399);
+  await h.render();
+  assert.deepEqual(h.calls, ids(posts.slice(0, 20)));
+  assert.equal(posts[22].querySelector('[data-xat-root]'), null);
+
+  h.scroll(405);
+  await h.render();
+  assert.deepEqual(h.calls, ids(posts));
+  assertTranslated(...posts.slice(20));
+  assert.equal(h.controller.getState().currentBatchUsed, 5);
+  assert.equal(h.controller.getState().standbyCount, 0);
+});
+
+test('a stalled batch size write times out and releases the following background save', { timeout: 6_000 }, async () => {
+  const { area, rows, writes } = testStorage({ [BATCH_SIZE]: 5 });
+  const set = area.set;
+  area.set = (items) => items[BATCH_SIZE] === 8 ? new Promise(() => {}) : set(items);
+
+  await assert.rejects(writeBatchSize(8, area, 15), { name: 'TimeoutError' });
+  assert.equal(rows.get(BATCH_SIZE), 5);
+
+  const stalled = handleMessage({ type: 'SET_BATCH_SIZE', batchSize: 8 }, area);
+  const following = handleMessage({ type: 'SET_BATCH_SIZE', batchSize: 9 }, area);
+  await settle();
+  assert.deepEqual(writes, []);
+  assert.deepEqual(await stalled, { ok: false, error: 'TimeoutError' });
+  assert.deepEqual(await following, { ok: true, batchSize: 9 });
+  assert.deepEqual(writes, [{ [BATCH_SIZE]: 9 }]);
+  assert.equal(rows.get(BATCH_SIZE), 9);
+});
+
+test('retry on a full queue preserves every waiting automatic translation', async (t) => {
+  const releaseActive = deferred<void>();
+  const h = createHarness({
+    initialBatchSize: 50,
+    async translate(tweetId) {
+      h.calls.push(tweetId);
+      if (h.calls.length <= 2) return errResult('NETWORK_ERROR', 'fixture request failed');
+      if (h.calls.length === 3) await releaseActive.promise;
+      return parseNativeTranslationResponse(tweetId, nativeResponse);
+    },
+  });
+  t.after(h.controller.stop);
+  const failed = h.append(2);
+  h.controller.start();
+  await h.render();
+  assert.deepEqual(h.calls, ids(failed));
+  const retryButtons = failed.map((article) => article.querySelector<HTMLButtonElement>('button[data-xat-retry]'));
+  assert.ok(retryButtons[0] && retryButtons[1]);
+
+  const automatic = h.append(50);
+  h.navigate('/sample_org');
+  assert.equal(h.controller.getState().pendingTargetCount, 50);
+  assert.deepEqual(h.calls, ids([...failed, automatic[0]]));
+  retryButtons[0].click();
+  // One active translation and all 50 waiting slots are now in use.
+  assert.equal(h.controller.getState().pendingTargetCount, 51);
+  retryButtons[1].click();
+  assert.equal(h.controller.getState().pendingTargetCount, 52);
+  assert.ok(automatic[1].querySelector('[data-xat-state="loading"]'));
+  assert.equal(h.controller.getState().currentBatchUsed, 50);
+
+  releaseActive.resolve();
+  await h.render();
+  assert.deepEqual(h.calls, ids([...failed, ...automatic, ...failed]));
+  assertTranslated(...automatic, ...failed);
+});
+
 const popupDir = resolve(import.meta.dirname, '../src/popup');
 const popupHtml = readFileSync(resolve(popupDir, 'popup.html'), 'utf8');
 const popupCss = readFileSync(resolve(popupDir, 'popup.css'), 'utf8');
@@ -1147,7 +1240,7 @@ test('popup DOM contains only master toggle and batch size without forbidden con
   const { initPopup } = await loadPopupModule();
   assert.equal(typeof initPopup, 'function');
 
-  const { doc, toggle, batchInput, batchFeedback } = createPopupDom();
+  const { doc, toggle, status, batchInput, batchFeedback } = createPopupDom();
   const main = doc.querySelector('main.popup');
   assert.ok(main);
   assert.equal(main.children.length, 3);
@@ -1159,6 +1252,8 @@ test('popup DOM contains only master toggle and batch size without forbidden con
   assert.deepEqual(inputs.map((el) => el.id), ['master-toggle', 'batch-size-input']);
   assert.equal(toggle.getAttribute('type'), 'checkbox');
   assert.equal(toggle.getAttribute('role'), 'switch');
+  assert.equal(status.getAttribute('role'), 'status');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
   assert.equal(batchInput.getAttribute('type'), 'text');
   assert.equal(batchInput.getAttribute('inputmode'), 'numeric');
   assert.equal(batchInput.getAttribute('autocomplete'), 'off');
@@ -1548,16 +1643,21 @@ test('popup dispatches rapid SET_BATCH_SIZE messages immediately, ignores stale 
     },
   });
   fallbackDom.emitInput('1');
+  await settle();
+  assert.deepEqual(fallbackGates.map((entry) => entry.value), [1]);
   fallbackDom.emitInput('15');
+  await settle();
+  assert.deepEqual(fallbackGates.map((entry) => entry.value), [1]);
+  fallbackDom.emitInput('25');
   await settle();
   assert.deepEqual(fallbackGates.map((entry) => entry.value), [1]);
   fallbackGates[0].gate.resolve();
   await settle();
-  assert.deepEqual(fallbackGates.map((entry) => entry.value), [1, 15]);
+  assert.deepEqual(fallbackGates.map((entry) => entry.value), [1, 25]);
   fallbackGates[1].gate.resolve();
   await settle();
-  assert.deepEqual(fallbackCommitted, [1, 15]);
-  assert.equal(fallbackDom.batchFeedback.textContent, '已保存：每批最多 15 条（对后续新批次生效）');
+  assert.deepEqual(fallbackCommitted, [1, 25]);
+  assert.equal(fallbackDom.batchFeedback.textContent, '已保存：每批最多 25 条（对后续新批次生效）');
 
   const nullSendGates: Array<ReturnType<typeof deferred<null>>> = [];
   const outOfOrderWrites: number[] = [];
@@ -1733,4 +1833,49 @@ test('popup skips IME composing input events and runs validation and save on com
     '仅支持正整数（如 20），不支持 0、负数、小数或非数字，当前仍沿用 18 条',
   );
   assert.equal(writes.length, writesBeforeInvalid);
+});
+
+test('popup never runs local fallback write for a stale seq after a newer valid SET_BATCH_SIZE was dispatched (G21)', async () => {
+  const { initPopup } = await loadPopupModule();
+  const { area, rows } = testStorage({ [ENABLED]: true, [BATCH_SIZE]: 20 });
+  const firstSend = deferred<null>();
+  const secondSend = deferred<void>();
+  const fallbackWrites: number[] = [];
+
+  const dom = createPopupDom();
+  await initPopup({
+    doc: dom.doc,
+    async sendMessage(message) {
+      if (message.type === 'SET_BATCH_SIZE' && message.batchSize === 6) {
+        return firstSend.promise;
+      }
+      if (message.type === 'SET_BATCH_SIZE' && message.batchSize === 60) {
+        await secondSend.promise;
+        return handleMessage(message, area);
+      }
+      return handleMessage(message, area);
+    },
+    async writeBatchSizeFn(batchSize) {
+      fallbackWrites.push(batchSize);
+      await writeBatchSize(batchSize, area);
+    },
+  });
+
+  dom.emitInput('6');
+  dom.emitInput('60');
+
+  // seq=1 (6) disconnects and returns null before seq=2 (60) completes (latestCommittedSeq is still 0).
+  firstSend.resolve(null);
+  await settle();
+  assert.deepEqual(fallbackWrites, []);
+  assert.equal(rows.get(BATCH_SIZE), 20);
+  assert.equal(dom.batchFeedback.textContent, '保存中…');
+
+  // seq=2 (60) succeeds through background storage serialization.
+  secondSend.resolve();
+  await settle();
+  assert.deepEqual(fallbackWrites, []);
+  assert.equal(rows.get(BATCH_SIZE), 60);
+  assert.equal(dom.batchInput.getAttribute('aria-invalid'), 'false');
+  assert.equal(dom.batchFeedback.textContent, '已保存：每批最多 60 条（对后续新批次生效）');
 });
