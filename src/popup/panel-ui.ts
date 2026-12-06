@@ -6,6 +6,7 @@ import type { OfflinePackController, OfflinePackSnapshot, OfflinePackState } fro
 import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_ENABLED,
+  STORAGE_KEYS,
   parseBatchSize,
   readBatchSize,
   readEnabled,
@@ -15,6 +16,10 @@ import {
 
 export type SendMessageFn = (message: ExtensionMessage) => Promise<ExtensionResponse | null | undefined>;
 export type SettingsPanelMode = 'modal' | 'window';
+export type PanelStorageChangeListener = (
+  changes: Record<string, { newValue?: unknown }>,
+  areaName: string,
+) => void;
 type BatchErrorKind = 'empty' | 'overflow' | 'invalid';
 type LoadResult<T> = { ok: true; value: T } | { ok: false; fallback: T };
 
@@ -31,6 +36,8 @@ export interface SettingsPanelDeps {
   readBatchSizeFn?: () => Promise<number>;
   writeBatchSizeFn?: (batchSize: number) => Promise<void>;
   offlinePacks?: OfflinePackController | null;
+  addStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
+  removeStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
   scheduleFrame?: (callback: () => void) => void;
 }
 
@@ -78,6 +85,43 @@ export function getSelectValue(select: HTMLSelectElement): string {
   }
   const selected = Array.from(select.options).find((option) => option.selected && option.value.length > 0);
   return selected?.value ?? select.options[0]?.value ?? PRESET_OFFLINE_LANGUAGES[0].code;
+}
+
+function formatOfflineLanguageLabel(code: string, label: string): string {
+  return `${label} (${code}) → 简中`;
+}
+
+function syncOfflineLanguageOptions(select: HTMLSelectElement): void {
+  const existing = Array.from(select.options);
+  const inSync =
+    existing.length === PRESET_OFFLINE_LANGUAGES.length &&
+    PRESET_OFFLINE_LANGUAGES.every((language, index) => {
+      const option = existing[index];
+      return (
+        option !== undefined &&
+        option.value === language.code &&
+        option.textContent === formatOfflineLanguageLabel(language.code, language.label)
+      );
+    });
+  if (inSync) {
+    return;
+  }
+
+  const currentValue = getSelectValue(select);
+  const hasCurrent = PRESET_OFFLINE_LANGUAGES.some((language) => language.code === currentValue);
+  const nextValue = hasCurrent ? currentValue : PRESET_OFFLINE_LANGUAGES[0].code;
+
+  const doc = select.ownerDocument;
+  while (select.firstChild) {
+    select.firstChild.remove();
+  }
+  for (const language of PRESET_OFFLINE_LANGUAGES) {
+    const option = doc.createElement('option');
+    option.value = language.code;
+    option.textContent = formatOfflineLanguageLabel(language.code, language.label);
+    select.append(option);
+  }
+  setSelectValue(select, nextValue);
 }
 
 function createCloseIcon(doc: Document): SVGElement {
@@ -220,7 +264,7 @@ export function buildSettingsPanelElement(doc: Document, options: SettingsPanelB
   PRESET_OFFLINE_LANGUAGES.forEach((language, index) => {
     const option = doc.createElement('option');
     option.value = language.code;
-    option.textContent = `${language.label} (${language.code}) → 简中`;
+    option.textContent = formatOfflineLanguageLabel(language.code, language.label);
     if (index === 0) {
       option.selected = true;
       option.setAttribute('selected', '');
@@ -554,6 +598,18 @@ function defaultScheduleFrame(callback: () => void): void {
   queueMicrotask(callback);
 }
 
+function defaultAddStorageChangeListener(listener: PanelStorageChangeListener): void {
+  if (typeof chrome !== 'undefined' && typeof chrome.storage?.onChanged?.addListener === 'function') {
+    chrome.storage.onChanged.addListener(listener);
+  }
+}
+
+function defaultRemoveStorageChangeListener(listener: PanelStorageChangeListener): void {
+  if (typeof chrome !== 'undefined' && typeof chrome.storage?.onChanged?.removeListener === 'function') {
+    chrome.storage.onChanged.removeListener(listener);
+  }
+}
+
 export async function bindSettingsPanel(
   root: ParentNode,
   deps: SettingsPanelDeps = {},
@@ -565,6 +621,11 @@ export async function bindSettingsPanel(
   const readBatchSizeFn = deps.readBatchSizeFn ?? readBatchSize;
   const writeBatchSizeFn = deps.writeBatchSizeFn ?? writeBatchSize;
   const scheduleFrame = deps.scheduleFrame ?? defaultScheduleFrame;
+  const hasCustomStorageListener = deps.addStorageChangeListener !== undefined;
+  const addStorageChangeListener = deps.addStorageChangeListener ?? defaultAddStorageChangeListener;
+  const removeStorageChangeListener = hasCustomStorageListener
+    ? deps.removeStorageChangeListener
+    : defaultRemoveStorageChangeListener;
 
   const {
     toggle,
@@ -581,6 +642,8 @@ export async function bindSettingsPanel(
     offlineFeedback,
   } = getElements(root);
 
+  syncOfflineLanguageOptions(offlineSelect);
+
   const ownedAdapter: ChromeOfflineAdapter | null =
     deps.offlinePacks === undefined && getDefaultTranslatorCtor()
       ? createChromeOfflineAdapter()
@@ -595,6 +658,8 @@ export async function bindSettingsPanel(
   let loadSeq = 0;
   let toggleWriteSeq = 0;
   let toggleWriteInFlight = false;
+  let storageEnabledUpdateSeq = 0;
+  let storageBatchUpdateSeq = 0;
   let initFrameSeq = 0;
 
   let saveSeq = 0;
@@ -677,9 +742,6 @@ export async function bindSettingsPanel(
     const cachedSnapshot = offlinePacks.getSnapshot(lang);
     if (cachedSnapshot) {
       renderOfflineSnapshot(cachedSnapshot);
-      if (cachedSnapshot.state === 'downloading') {
-        return Promise.resolve();
-      }
     } else {
       renderOfflineSnapshot({ sourceLanguage: lang, state: 'checking', progress: null });
     }
@@ -899,11 +961,62 @@ export async function bindSettingsPanel(
     })();
   };
 
+  const handleStorageChange: PanelStorageChangeListener = (changes, areaName) => {
+    if (disposed || areaName !== 'local') {
+      return;
+    }
+
+    if (STORAGE_KEYS.ENABLED in changes) {
+      const nextEnabled = changes[STORAGE_KEYS.ENABLED]?.newValue;
+      if (typeof nextEnabled === 'boolean') {
+        storageEnabledUpdateSeq += 1;
+        lastEnabled = nextEnabled;
+        loadedEnabledKnown = true;
+        if (!toggleWriteInFlight) {
+          renderState(toggle, status, nextEnabled);
+        }
+      }
+    }
+
+    if (STORAGE_KEYS.BATCH_SIZE in changes) {
+      const nextBatch = changes[STORAGE_KEYS.BATCH_SIZE]?.newValue;
+      if (typeof nextBatch === 'number' && parseBatchSize(nextBatch) !== null) {
+        storageBatchUpdateSeq += 1;
+        const shouldSyncUi =
+          !loadedBatchSizeKnown || nextBatch !== lastValidBatchSize || batchInput.value !== String(nextBatch);
+        lastValidBatchSize = nextBatch;
+        loadedBatchSizeKnown = true;
+        if (pendingWriteCount === 0 && activeErrorKind === null && !saveErrorActive) {
+          if (shouldSyncUi) {
+            batchInput.value = String(nextBatch);
+            setBatchFeedback(batchInput, batchFeedback, false, formatCurrentBatchText(nextBatch));
+          }
+        } else if (activeErrorKind !== null) {
+          setBatchFeedback(
+            batchInput,
+            batchFeedback,
+            true,
+            formatBatchErrorText(activeErrorKind, lastValidBatchSize),
+          );
+        } else if (saveErrorActive) {
+          setBatchFeedback(
+            batchInput,
+            batchFeedback,
+            true,
+            formatBatchSaveFailureText(lastValidBatchSize),
+          );
+        }
+      }
+    }
+  };
+
   const loadSettings = async (isInitial: boolean): Promise<void> => {
     loadSeq += 1;
     const seq = loadSeq;
     const startToggleSeq = toggleWriteSeq;
     const startSaveSeq = saveSeq;
+    const startStorageEnabledSeq = storageEnabledUpdateSeq;
+    const startStorageBatchSeq = storageBatchUpdateSeq;
 
     if (isInitial) {
       suppressSwitchTransitionOnce();
@@ -920,7 +1033,10 @@ export async function bindSettingsPanel(
         return;
       }
 
-      if (isInitial || (!toggleWriteInFlight && toggleWriteSeq === startToggleSeq)) {
+      if (
+        storageEnabledUpdateSeq === startStorageEnabledSeq &&
+        (isInitial || (!toggleWriteInFlight && toggleWriteSeq === startToggleSeq))
+      ) {
         if (!isInitial && enabledResult.ok && toggle.checked !== enabledResult.value) {
           suppressSwitchTransitionOnce();
           releaseSwitchTransitionSoon();
@@ -937,7 +1053,10 @@ export async function bindSettingsPanel(
         }
       }
 
-      if (isInitial || (pendingWriteCount === 0 && saveSeq === startSaveSeq)) {
+      if (
+        storageBatchUpdateSeq === startStorageBatchSeq &&
+        (isInitial || (pendingWriteCount === 0 && saveSeq === startSaveSeq))
+      ) {
         activeErrorKind = null;
         saveErrorActive = false;
         if (batchResult.ok) {
@@ -964,6 +1083,7 @@ export async function bindSettingsPanel(
     }
   };
 
+  addStorageChangeListener(handleStorageChange);
   offlineSelect.addEventListener('change', handleOfflineSelectChange);
   offlineDownloadBtn.addEventListener('click', handleDownloadClick);
   batchInput.addEventListener('input', handleBatchEvent);
@@ -984,6 +1104,7 @@ export async function bindSettingsPanel(
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      removeStorageChangeListener?.(handleStorageChange);
       unsubscribeOffline?.();
       offlineSelect.removeEventListener('change', handleOfflineSelectChange);
       offlineDownloadBtn.removeEventListener('click', handleDownloadClick);

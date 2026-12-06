@@ -6,11 +6,10 @@ export interface FeedCandidate {
   isTruncated: boolean;
 }
 
-const URL_REGEX = /https?:\/\/\S+|(?:www\.)\S+/gi;
-const MENTION_OR_HASHTAG_REGEX = /[@#][\p{L}\p{N}_]+/gu;
-const EMOJI_OR_NON_LETTER_REGEX = /[^\p{Script=Han}\p{Letter}]+/gu;
+export const PLAIN_SOURCE_TOKEN = /https?:\/\/\S+|(?<![\p{L}\p{M}\p{N}_@＠#＃+\-])[@＠#＃][\p{L}\p{M}\p{N}_]+/giu;
 const HAN_REGEX = /\p{Script=Han}/gu;
 const KANA_REGEX = /[\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+const HIRAGANA_REGEX = /\p{Script=Hiragana}/gu;
 const HANGUL_REGEX = /\p{Script=Hangul}/gu;
 const STATUS_ID_REGEX = /\/status\/(\d+)/;
 
@@ -32,33 +31,36 @@ export function isInsideNonTargetRegion(article: Element): boolean {
   ) !== null;
 }
 
-export function isChineseDominant(text: string, lang?: string | null): boolean {
-  const cleaned = text
-    .replace(URL_REGEX, ' ')
-    .replace(MENTION_OR_HASHTAG_REGEX, ' ')
-    .replace(EMOJI_OR_NON_LETTER_REGEX, '');
+export function cleanLanguageText(text: string): string {
+  return text.replace(PLAIN_SOURCE_TOKEN, ' ').replace(/www\.\S+/gi, ' ').replace(/\P{Letter}/gu, '');
+}
 
-  const totalChars = Array.from(cleaned).length;
-  if (totalChars === 0) {
-    return false;
-  }
+export function countLanguageScripts(letters: string) {
+  return {
+    totalChars: Array.from(letters).length,
+    hanCount: letters.match(HAN_REGEX)?.length ?? 0,
+    kanaCount: letters.match(KANA_REGEX)?.length ?? 0,
+    hiraganaCount: letters.match(HIRAGANA_REGEX)?.length ?? 0,
+    hangulCount: letters.match(HANGUL_REGEX)?.length ?? 0,
+  };
+}
 
+function isChineseScriptMix(counts: ReturnType<typeof countLanguageScripts>, lang?: string | null): boolean {
+  const { totalChars, hanCount, kanaCount, hiraganaCount, hangulCount } = counts;
+  if (totalChars === 0) return false;
   const normalizedLang = (lang ?? '').trim().toLowerCase();
   const isExplicitZh = normalizedLang === 'zh' || normalizedLang.startsWith('zh-');
-  const hanCount = cleaned.match(HAN_REGEX)?.length ?? 0;
 
-  const kanaCount = cleaned.match(KANA_REGEX)?.length ?? 0;
   if (
     kanaCount > 0 &&
     (normalizedLang === 'ja' ||
       normalizedLang.startsWith('ja-') ||
       (!isExplicitZh && kanaCount / totalChars >= 0.25) ||
-      (isExplicitZh && kanaCount >= hanCount))
+      (isExplicitZh && (kanaCount >= hanCount || (hiraganaCount >= 2 && hiraganaCount / totalChars >= 0.25))))
   ) {
     return false;
   }
 
-  const hangulCount = cleaned.match(HANGUL_REGEX)?.length ?? 0;
   if (
     hangulCount > 0 &&
     (normalizedLang === 'ko' ||
@@ -72,17 +74,13 @@ export function isChineseDominant(text: string, lang?: string | null): boolean {
   return hanCount / totalChars >= 0.35;
 }
 
+export function isChineseDominant(text: string, lang?: string | null): boolean {
+  return isChineseScriptMix(countLanguageScripts(cleanLanguageText(text)), lang);
+}
+
 export function isSkippableText(text: string, lang?: string | null): boolean {
-  const withoutUrlsAndTags = text
-    .replace(URL_REGEX, ' ')
-    .replace(MENTION_OR_HASHTAG_REGEX, ' ')
-    .replace(EMOJI_OR_NON_LETTER_REGEX, '');
-
-  if (withoutUrlsAndTags.length === 0) {
-    return true;
-  }
-
-  return isChineseDominant(text, lang);
+  const counts = countLanguageScripts(cleanLanguageText(text));
+  return counts.totalChars === 0 || isChineseScriptMix(counts, lang);
 }
 
 function hasAncestorWithin(article: Element, element: Element, selector: string): boolean {

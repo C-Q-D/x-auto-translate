@@ -5,16 +5,17 @@ import {
   createPersistentTranslationCache,
   isEntryExpired,
   isSourceCompatible,
+  preservesFullTranslation,
 } from '../shared/cache.ts';
 import type { SourceFingerprint, TranslationCacheEntry, TranslationCacheStore } from '../shared/cache.ts';
-import { okResult } from '../shared/errors.ts';
-import type { Result, StructuredError, TranslatedPost } from '../shared/errors.ts';
+import { errResult, okResult } from '../shared/errors.ts';
+import type { FreeTierTranslation, Result, StructuredError, TranslatedPost } from '../shared/errors.ts';
 import type { ContentCommandMessage, ContentCommandResponse } from '../shared/messages.ts';
 import type { OfflinePackController, OfflinePackSnapshot } from '../shared/offline-languages.ts';
 import { DEFAULT_BATCH_SIZE, STORAGE_KEYS, getDefaultCacheStorageArea, parseBatchSize, readBatchSize, readEnabled } from '../shared/storage.ts';
 import { BatchScheduler } from './batch-scheduler.ts';
 import type { StandbyItem, StandbyTarget } from './batch-scheduler.ts';
-import { extractFeedCandidate, extractTweetId, isTruncatedFoldedArticle } from './extractor.ts';
+import { extractFeedCandidate, extractTweetId } from './extractor.ts';
 import { extractCanonicalSourceText, extractPlainComparableText } from './format-guard.ts';
 import { createFreeTierTranslator } from './free-tier-translator.ts';
 import type { FreeTierTranslator } from './free-tier-translator.ts';
@@ -265,7 +266,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   function setMemoryCache(entry: TranslationCacheEntry): TranslationCacheEntry {
     const { tweetId } = entry;
     const existing = memoryCache.get(tweetId);
-    if (existing?.tier === 'llm' && entry.tier === 'free' && canUseCachedEntry(existing, entry)) {
+    if (existing && canUseCachedEntry(existing, entry) &&
+        ((existing.tier === 'llm' && entry.tier === 'free') || preservesFullTranslation(existing, entry))) {
       return existing;
     }
     memoryCache.delete(tweetId);
@@ -297,6 +299,15 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
   function clearTargetLoading(tweetId: string, textEl: HTMLElement): void {
     if (textEl.nextElementSibling?.getAttribute('data-xat-root') === tweetId) clearLoadingState(textEl);
+  }
+
+  function matchesTweetSource(tweetId: string, targetEl: HTMLElement, expectedSource: SourceFingerprint): boolean {
+    if (!targetEl.isConnected) return false;
+    const article = targetEl.closest(ARTICLE_SELECTOR);
+    const candidate = article && extractFeedCandidate(article);
+    if (candidate?.tweetId !== tweetId || candidate.textEl !== targetEl ||
+        candidate.isTruncated !== expectedSource.sourceTruncated) return false;
+    return fingerprintSource(targetEl, candidate.isTruncated).sourceHash === expectedSource.sourceHash;
   }
 
   function mountCacheEntry(textEl: HTMLElement, entry: TranslationCacheEntry): void {
@@ -370,14 +381,24 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     };
 
     void (async () => {
-      let translatedSource = source;
-      const result = await queue.enqueue(
+      let activeTextEl: HTMLElement | undefined;
+      let activeArticle: Element | null = null;
+      let sourceInvalid = false;
+      function isSourceCurrent(): boolean {
+        if (activeTextEl && matchesTweetSource(tweetId, activeTextEl, source)) return true;
+        sourceInvalid = true;
+        return false;
+      }
+      const result = await queue.enqueue<FreeTierTranslation>(
         (signal) => {
-          const activeTextEl = [...targets].find((targetEl) => targetEl.isConnected) ?? textEl;
-          const article = activeTextEl.closest(ARTICLE_SELECTOR);
-          if (article) translatedSource = fingerprintSource(activeTextEl, isTruncatedFoldedArticle(article));
+          activeTextEl = [...targets].find((targetEl) => matchesTweetSource(tweetId, targetEl, source));
+          if (!activeTextEl) {
+            sourceInvalid = true;
+            return Promise.resolve(errResult('CANCELLED', 'Translation source changed'));
+          }
+          activeArticle = activeTextEl.closest(ARTICLE_SELECTOR);
           return freeTierTranslator.translate({
-            tweetId, textEl: activeTextEl, lang: activeTextEl.getAttribute('lang'),
+            tweetId, textEl: activeTextEl, lang: activeTextEl.getAttribute('lang'), isSourceCurrent,
           }, signal);
         },
         {
@@ -385,7 +406,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
           onCancel: clearTargets,
         },
       );
-      if (!isCurrentRun(runGeneration) || (!result.ok && result.error.code === 'CANCELLED')) {
+      if (!isCurrentRun(runGeneration) || (!result.ok && result.error.code === 'CANCELLED' && !sourceInvalid)) {
         clearTargets();
         return;
       }
@@ -393,39 +414,57 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       if (result.ok) {
         const nowMs = nowFn();
         const { provider, translated } = result.data;
-        const entry = { tweetId, ...translatedSource, tier: 'free', provider, translated } as const;
-        translatedEntry = setMemoryCache({
+        const entry = { tweetId, ...source, tier: 'free', provider, translated } as const;
+        const record: TranslationCacheEntry = {
           ...entry,
           schemaVersion: CACHE_SCHEMA_VERSION,
           createdAt: nowMs,
           updatedAt: nowMs,
-        });
-        void persistentCache?.set(entry).catch((err) => warnCacheFailure(tweetId, 'set', err));
-      } else {
+        };
+        translatedEntry = record;
+        if (provider !== 'chrome-offline' || isSourceCurrent()) {
+          translatedEntry = setMemoryCache(record);
+          void persistentCache?.set(entry).catch((err) => warnCacheFailure(tweetId, 'set', err));
+        }
+      } else if (result.error.code !== 'CANCELLED') {
         const context: Record<string, unknown> = { tweetId, code: result.error.code };
         if (result.error.httpStatus !== undefined) context.httpStatus = result.error.httpStatus;
         if (result.error.sourceLanguage !== undefined) context.sourceLanguage = result.error.sourceLanguage;
+        if (result.error.fallbackFromCode !== undefined) context.fallbackFromCode = result.error.fallbackFromCode;
         warnFn('[x-auto-translate] translation failed', context);
       }
 
       scheduleFrame(() => {
+        const expandedArticles = new Set<Element>();
         try {
           if (!isCurrentRun(runGeneration)) return;
           for (const targetEl of targets) {
-            if (!targetEl.isConnected || !targetEl.parentElement) continue;
+            if (!matchesTweetSource(tweetId, targetEl, source)) {
+              clearTargetLoading(tweetId, targetEl);
+              if (source.sourceTruncated) {
+                const article = targetEl.closest(ARTICLE_SELECTOR) ?? (targetEl === activeTextEl ? activeArticle : null);
+                const candidate = article && extractFeedCandidate(article);
+                if (article?.isConnected && candidate?.tweetId === tweetId && !candidate.isTruncated) {
+                  clearTargetLoading(tweetId, candidate.textEl);
+                  expandedArticles.add(article);
+                }
+              }
+              continue;
+            }
             const sibling = targetEl.nextElementSibling;
             if (sibling?.getAttribute('data-xat-root') !== tweetId || sibling.getAttribute('data-xat-state') !== 'loading') continue;
             if (translatedEntry) {
               mountCacheEntry(targetEl, translatedEntry);
-            } else if (!result.ok) {
+            } else if (!result.ok && result.error.code !== 'CANCELLED') {
               const failedError = result.error;
               mountErrorState(targetEl, tweetId, failedError, () =>
-                retryTweet(tweetId, targetEl, failedError, translatedSource.sourceHash));
+                retryTweet(tweetId, targetEl, failedError, source.sourceHash));
             }
           }
         } finally {
           clearTargets();
         }
+        for (const article of expandedArticles) handleArticleVisible(article);
       });
     })();
   }

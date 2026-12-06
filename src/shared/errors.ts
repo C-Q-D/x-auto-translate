@@ -14,6 +14,7 @@ export interface StructuredError {
   message: string;
   httpStatus?: number;
   sourceLanguage?: string;
+  fallbackFromCode?: ErrorCode;
 }
 
 export interface TranslationEntityUrl {

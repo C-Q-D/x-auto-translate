@@ -2,14 +2,10 @@ import { errResult, okResult } from '../shared/errors.ts';
 import type { FreeTierTranslation, Result, TranslatedPost } from '../shared/errors.ts';
 import type { OfflinePackController } from '../shared/offline-languages.ts';
 import { createChromeOfflineAdapter } from './chrome-offline-adapter.ts';
-import type { ChromeOfflineAdapter } from './chrome-offline-adapter.ts';
+import type { ChromeOfflineAdapter, OfflineTranslateRequest } from './chrome-offline-adapter.ts';
 import { translateWithXNative } from './x-native-adapter.ts';
 
-export interface FreeTierTranslateRequest {
-  tweetId: string;
-  textEl: HTMLElement;
-  lang: string | null;
-}
+export type FreeTierTranslateRequest = OfflineTranslateRequest;
 
 export interface FreeTierTranslator {
   translate(request: FreeTierTranslateRequest, signal: AbortSignal): Promise<Result<FreeTierTranslation>>;
@@ -34,10 +30,21 @@ export function createFreeTierTranslator(deps: FreeTierTranslatorDeps = {}): Fre
       if (signal.aborted) return errResult('CANCELLED', 'Translation cancelled');
       if (native.ok) return okResult({ provider: 'x-native', translated: native.data });
       if (native.error.code === 'CANCELLED') return native;
+      if (request.isSourceCurrent?.() === false) return errResult('CANCELLED', 'Translation source changed');
 
       const offline = await offlineAdapter.translate(request, signal);
       if (signal.aborted) return errResult('CANCELLED', 'Translation cancelled');
-      return offline.ok ? okResult({ provider: 'chrome-offline', translated: offline.data }) : offline;
+      if (offline.ok) return okResult({ provider: 'chrome-offline', translated: offline.data });
+      if (offline.error.code === 'CANCELLED') return offline;
+      const httpStatus = offline.error.httpStatus ?? native.error.httpStatus;
+      return {
+        ok: false,
+        error: {
+          ...offline.error,
+          fallbackFromCode: native.error.code,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+        },
+      };
     },
     prewarmOffline: (lang) => offlineAdapter.prewarm(lang),
     resolveOfflineSourceLanguageSync: (textEl, lang) => offlineAdapter.resolveSourceLanguageSync(textEl, lang),

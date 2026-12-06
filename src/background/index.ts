@@ -211,8 +211,8 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
       const { left, top, width, height } = await windows.getCurrent();
       if (typeof left === 'number' && Number.isFinite(left) && typeof top === 'number' && Number.isFinite(top) &&
           typeof width === 'number' && Number.isFinite(width) && typeof height === 'number' && Number.isFinite(height)) {
-        position.left = Math.max(0, Math.round(left + (width - FALLBACK_WIDTH) / 2));
-        position.top = Math.max(0, Math.round(top + (height - FALLBACK_HEIGHT) / 2));
+        position.left = Math.round(left + (width - FALLBACK_WIDTH) / 2);
+        position.top = Math.round(top + (height - FALLBACK_HEIGHT) / 2);
       }
     } catch (err) {
       reportFailure('locate_settings_window', err);

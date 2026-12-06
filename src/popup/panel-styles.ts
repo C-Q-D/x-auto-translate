@@ -664,6 +664,12 @@ body {
   box-shadow: none;
 }
 
+.number-input.is-invalid:focus-visible:not(:disabled),
+.number-input[aria-invalid="true"]:focus-visible:not(:disabled) {
+  outline: 1.5px solid var(--lumno-color-error);
+  outline-offset: 1px;
+}
+
 .number-input:disabled {
   opacity: 0.56;
   cursor: not-allowed;

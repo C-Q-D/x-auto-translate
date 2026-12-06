@@ -462,7 +462,13 @@ test('visible folded markers permit X-native list/detail reuse but offline trunc
   assert.deepEqual(removals, []);
   assert.equal(isSourceCompatible(storedEntry(truncated), { ...full, sourcePreview: 'too short' }), false);
 
-  await cache.set({ ...truncated, provider: 'chrome-offline' });
+  assert.equal(await cache.set({ ...truncated, provider: 'chrome-offline' }), 'skipped_full_priority');
+  assert.deepEqual(await cache.get(tweetId, full), storedEntry(full));
+
+  await cache.delete(tweetId);
+  removals.length = 0;
+
+  assert.equal(await cache.set({ ...truncated, provider: 'chrome-offline' }), 'written');
   assert.equal(await cache.get(tweetId, full), null);
   assert.deepEqual(removals, [[makeCacheKey(tweetId)]]);
   assert.equal(rows.has(makeCacheKey(tweetId)), false);

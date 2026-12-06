@@ -15,6 +15,7 @@ export type SettingsModalWindowLike = {
 export interface SettingsModalDeps extends Omit<SettingsPanelDeps, 'mode' | 'offlinePacks'> {
   doc?: Document;
   win?: SettingsModalWindowLike | null;
+  onMountRoot?: (root: ParentNode) => void;
 }
 
 function parseRgbLuminance(color: string): number | null {
@@ -41,33 +42,41 @@ function parseRgbLuminance(color: string): number | null {
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
 }
 
+function readElementLuminance(target: Element, win: SettingsModalWindowLike): number | null {
+  if (typeof win.getComputedStyle !== 'function') {
+    return null;
+  }
+  try {
+    const bg = win.getComputedStyle(target).backgroundColor;
+    return typeof bg === 'string' ? parseRgbLuminance(bg) : null;
+  } catch {
+    return null;
+  }
+}
+
+function matchesDarkColorScheme(win: SettingsModalWindowLike): boolean {
+  if (typeof win.matchMedia !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(win.matchMedia('(prefers-color-scheme: dark)').matches);
+  } catch {
+    return false;
+  }
+}
+
 function detectTheme(doc: Document, win: SettingsModalWindowLike | null): 'light' | 'dark' {
-  if (typeof win?.getComputedStyle === 'function') {
-    for (const target of [doc.body, doc.documentElement]) {
-      if (!target) continue;
-      try {
-        const bg = win.getComputedStyle(target).backgroundColor;
-        const luminance = typeof bg === 'string' ? parseRgbLuminance(bg) : null;
-        if (luminance !== null) {
-          return luminance < 0.5 ? 'dark' : 'light';
-        }
-      } catch {
-        // Ignore computed style failures in minimal DOM environments.
-      }
+  if (!win) {
+    return 'light';
+  }
+  for (const target of [doc.body, doc.documentElement]) {
+    if (!target) continue;
+    const luminance = readElementLuminance(target, win);
+    if (luminance !== null) {
+      return luminance < 0.5 ? 'dark' : 'light';
     }
   }
-
-  if (typeof win?.matchMedia === 'function') {
-    try {
-      if (win.matchMedia('(prefers-color-scheme: dark)').matches) {
-        return 'dark';
-      }
-    } catch {
-      // Ignore matchMedia failures in minimal DOM environments.
-    }
-  }
-
-  return 'light';
+  return matchesDarkColorScheme(win) ? 'dark' : 'light';
 }
 
 function isDialogOpen(dialog: HTMLDialogElement | null): boolean {
@@ -108,6 +117,7 @@ export function createSettingsModal(
   deps?: SettingsModalDeps,
 ): SettingsModalController {
   let host: HTMLElement | null = null;
+  let shadowRoot: ShadowRoot | null = null;
   let dialog: HTMLDialogElement | null = null;
   let panelHandle: SettingsPanelHandle | null = null;
   let backdropClickHandler: ((event: Event) => void) | null = null;
@@ -136,8 +146,9 @@ export function createSettingsModal(
     nextHost.id = SETTINGS_HOST_ID;
     nextHost.setAttribute('data-xat-ui', 'true');
 
-    const container: ParentNode =
-      typeof nextHost.attachShadow === 'function' ? nextHost.attachShadow({ mode: 'open' }) : nextHost;
+    const attachedShadow =
+      typeof nextHost.attachShadow === 'function' ? nextHost.attachShadow({ mode: 'closed' }) : null;
+    const container: ParentNode = attachedShadow ?? nextHost;
 
     const style = doc.createElement('style');
     style.textContent = SETTINGS_PANEL_CSS;
@@ -192,7 +203,9 @@ export function createSettingsModal(
     mountTarget.append(nextHost);
 
     host = nextHost;
+    shadowRoot = attachedShadow;
     dialog = nextDialog;
+    deps?.onMountRoot?.(shadowRoot ?? nextHost);
 
     void bindSettingsPanel(panel, {
       mode: 'modal',
@@ -202,6 +215,8 @@ export function createSettingsModal(
       writeEnabledFn: deps?.writeEnabledFn,
       readBatchSizeFn: deps?.readBatchSizeFn,
       writeBatchSizeFn: deps?.writeBatchSizeFn,
+      addStorageChangeListener: deps?.addStorageChangeListener,
+      removeStorageChangeListener: deps?.removeStorageChangeListener,
       scheduleFrame: deps?.scheduleFrame,
     }).then(
       (handle) => {
@@ -275,6 +290,7 @@ export function createSettingsModal(
     panelHandle = null;
     host?.remove();
     host = null;
+    shadowRoot = null;
     dialog = null;
   };
 

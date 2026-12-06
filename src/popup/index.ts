@@ -2,7 +2,7 @@ import { createChromeOfflineAdapter } from '../content/chrome-offline-adapter.ts
 import { getDefaultTranslatorCtor } from '../shared/offline-languages.ts';
 import type { OfflinePackController } from '../shared/offline-languages.ts';
 import { bindSettingsPanel } from './panel-ui.ts';
-import type { SendMessageFn, SettingsPanelHandle } from './panel-ui.ts';
+import type { PanelStorageChangeListener, SendMessageFn, SettingsPanelHandle } from './panel-ui.ts';
 
 export interface PopupDeps {
   doc?: Document;
@@ -13,6 +13,8 @@ export interface PopupDeps {
   readBatchSizeFn?: () => Promise<number>;
   writeBatchSizeFn?: (batchSize: number) => Promise<void>;
   offlinePacks?: OfflinePackController;
+  addStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
+  removeStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
 }
 
 export async function initPopup(deps?: PopupDeps): Promise<void> {
@@ -25,15 +27,28 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
   const offlinePacks: OfflinePackController | null = deps?.offlinePacks ?? localAdapter;
 
   let cleanedUp = false;
+  let pendingFocusRefresh = false;
   let handle: SettingsPanelHandle | null = null;
+  const onFocus = (): void => {
+    if (cleanedUp) return;
+    if (handle) {
+      void handle.refresh();
+    } else {
+      pendingFocusRefresh = true;
+    }
+  };
   const onPageHide = (): void => {
     if (cleanedUp) return;
     cleanedUp = true;
+    if (typeof win?.removeEventListener === 'function') {
+      win.removeEventListener('focus', onFocus);
+    }
     handle?.dispose();
     localAdapter?.stop();
   };
 
   if (typeof win?.addEventListener === 'function') {
+    win.addEventListener('focus', onFocus);
     win.addEventListener('pagehide', onPageHide, { once: true });
   }
 
@@ -46,12 +61,18 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
       readBatchSizeFn: deps?.readBatchSizeFn,
       writeBatchSizeFn: deps?.writeBatchSizeFn,
       offlinePacks,
+      addStorageChangeListener: deps?.addStorageChangeListener,
+      removeStorageChangeListener: deps?.removeStorageChangeListener,
     });
     if (cleanedUp) {
       handle.dispose();
+    } else if (pendingFocusRefresh) {
+      pendingFocusRefresh = false;
+      void handle.refresh();
     }
   } catch (error) {
     if (typeof win?.removeEventListener === 'function') {
+      win.removeEventListener('focus', onFocus);
       win.removeEventListener('pagehide', onPageHide);
     }
     localAdapter?.stop();

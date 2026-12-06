@@ -665,6 +665,7 @@ function groupLines(tokens: InlineToken[]): InlineToken[][][] {
   let paragraph = [line];
   const paragraphs = [paragraph];
   let newlines = 0;
+  let pendingWhitespace = '';
   function append(token: InlineToken): void {
     if (newlines > 0) {
       line = [];
@@ -674,6 +675,8 @@ function groupLines(tokens: InlineToken[]): InlineToken[][][] {
       }
       paragraph.push(line);
       newlines = 0;
+      if (pendingWhitespace) line.push({ type: 'text', text: pendingWhitespace });
+      pendingWhitespace = '';
     }
     line.push(token);
   }
@@ -683,7 +686,10 @@ function groupLines(tokens: InlineToken[]): InlineToken[][][] {
       continue;
     }
     for (const part of token.text.split(/(\n+)/)) {
-      if (part.startsWith('\n')) newlines += part.length;
+      if (part.startsWith('\n')) {
+        newlines += part.length;
+        pendingWhitespace = '';
+      } else if (newlines > 0 && !part.trim()) pendingWhitespace += part;
       else if (part) append({ type: 'text', text: part });
     }
   }

@@ -15,6 +15,7 @@ import type {
   OfflinePackSnapshot,
   OfflinePackState,
 } from '../shared/offline-languages.ts';
+import { cleanLanguageText, countLanguageScripts, PLAIN_SOURCE_TOKEN } from './extractor.ts';
 import { extractSourceDomSegments, safeEncodeURIComponent } from './format-guard.ts';
 import type { OriginalAnchor, SourceDomSegment } from './format-guard.ts';
 
@@ -29,10 +30,11 @@ export interface ChromeOfflineAdapterDeps {
   downloadWaitMs?: number;
 }
 
-interface OfflineTranslateRequest {
+export interface OfflineTranslateRequest {
   tweetId: string;
   textEl: HTMLElement;
   lang: string | null;
+  isSourceCurrent?: () => boolean;
 }
 
 export interface ChromeOfflineAdapter extends OfflinePackController {
@@ -66,28 +68,26 @@ function normalizeLanguage(lang: string | null | undefined): string | null {
 
 function analyzeLanguage(segments: SourceDomSegment[], lang: string | null) {
   const text = segments.flatMap((segment) => segment.type === 'text' ? [segment.text] : []).join(' ');
-  const letters = text
-    .replace(/(?:https?:\/\/|www\.)\S+/gi, ' ')
-    .replace(/[@＠#＃][\p{L}\p{M}\p{N}_]+/gu, ' ')
-    .replace(/\P{Letter}/gu, '');
-  const totalLetters = Array.from(letters).length;
-  const hanCount = letters.match(/\p{Script=Han}/gu)?.length ?? 0;
-  const kanaCount = letters.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
-  const hangulCount = letters.match(/\p{Script=Hangul}/gu)?.length ?? 0;
-  const latinCount = letters.match(/\p{Script=Latin}/gu)?.length ?? 0;
-  const nonHanLetters = totalLetters - hanCount;
+  const letters = cleanLanguageText(text);
+  const { totalChars, hanCount, kanaCount, hangulCount } = countLanguageScripts(letters);
+  const nonHanLetters = totalChars - hanCount;
 
   let preferred = normalizeLanguage(lang);
-  if (kanaCount > 0 && (kanaCount >= latinCount ||
-      (nonHanLetters > 0 && (kanaCount + hanCount) / totalLetters >= 0.5 && kanaCount / nonHanLetters >= 0.3))) {
+  function isStrongScript(count: number, competingCount: number): boolean {
+    return count >= 2 && count > competingCount && (
+      count >= nonHanLetters - count ||
+      (preferred === null && count >= 3 && count / nonHanLetters >= 0.4) ||
+      ((count + hanCount) / totalChars >= 0.5 && count / nonHanLetters >= 0.3)
+    );
+  }
+  if (isStrongScript(kanaCount, hangulCount)) {
     preferred = 'ja';
-  } else if (hangulCount > 0 && (hangulCount >= latinCount ||
-      (nonHanLetters > 0 && hangulCount / nonHanLetters >= 0.3))) {
+  } else if (isStrongScript(hangulCount, kanaCount)) {
     preferred = 'ko';
   }
 
-  let heuristic: string | null = null;
-  let maxLetters = 0;
+  let heuristic: string | null = kanaCount > 0 && kanaCount >= hangulCount ? 'ja' : hangulCount > 0 ? 'ko' : null;
+  let maxLetters = Math.max(kanaCount, hangulCount);
   for (const [language, script] of SCRIPT_LANGUAGES) {
     const count = letters.match(script)?.length ?? 0;
     if (count > maxLetters) {
@@ -96,6 +96,21 @@ function analyzeLanguage(segments: SourceDomSegment[], lang: string | null) {
     }
   }
   return { text, preferred, heuristic, nonHanLetters };
+}
+
+type PlainTextPiece = { type: 'text'; text: string; protected: boolean };
+type TranslationPiece = Exclude<SourceDomSegment, { type: 'text' }> | PlainTextPiece;
+
+function splitPlainText(text: string): PlainTextPiece[] {
+  const pieces: PlainTextPiece[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(PLAIN_SOURCE_TOKEN)) {
+    if (cursor < match.index) pieces.push({ type: 'text', text: text.slice(cursor, match.index), protected: false });
+    pieces.push({ type: 'text', text: match[0], protected: true });
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) pieces.push({ type: 'text', text: text.slice(cursor), protected: false });
+  return pieces;
 }
 
 function canTranslate(text: string, sourceLanguage: string): boolean {
@@ -141,36 +156,42 @@ class WaitInterrupted extends Error {
 
 async function waitFor<T>(
   operation: () => Promise<T>,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   timeout?: { ms: number; code: OfflineErrorCode },
+  onInterrupt?: () => void,
 ): Promise<T> {
+  if (signal?.aborted) throw new WaitInterrupted('CANCELLED');
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: () => void = () => {};
   const interrupted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(new WaitInterrupted('CANCELLED'));
-    signal.addEventListener('abort', onAbort, { once: true });
+    const interrupt = (code: OfflineErrorCode) => {
+      reject(new WaitInterrupted(code));
+      onInterrupt?.();
+    };
+    onAbort = () => interrupt('CANCELLED');
+    signal?.addEventListener('abort', onAbort, { once: true });
     if (timeout && timeout.ms > 0) {
-      timer = setTimeout(() => reject(new WaitInterrupted(timeout.code)), timeout.ms);
+      timer = setTimeout(() => interrupt(timeout.code), timeout.ms);
     }
   });
   try {
-    if (signal.aborted) throw new WaitInterrupted('CANCELLED');
     // The race attaches rejection handlers even when Chrome settles after we stop waiting.
     return await Promise.race([Promise.resolve().then(() => {
-      if (signal.aborted) throw new WaitInterrupted('CANCELLED');
+      if (signal?.aborted) throw new WaitInterrupted('CANCELLED');
       return operation();
     }), interrupted]);
   } finally {
-    signal.removeEventListener('abort', onAbort);
+    signal?.removeEventListener('abort', onAbort);
     if (timer !== undefined) clearTimeout(timer);
   }
 }
 
-function safeDestroy(instance: { destroy?(): void } | null): void {
+function safeDestroy(instance: { destroy?(): void } | null): boolean {
   try {
     instance?.destroy?.();
+    return true;
   } catch {
-    // An instance can already have been destroyed by Chrome. Continue releasing the rest.
+    return false;
   }
 }
 
@@ -187,10 +208,13 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
   const getLanguageDetectorCtor = deps.getLanguageDetectorCtor ?? getDefaultLanguageDetectorCtor;
   const hasUserActivation = deps.hasUserActivation ?? (() => globalThis.navigator?.userActivation?.isActive === true);
   const translateTimeoutMs = deps.translateTimeoutMs ?? DEFAULT_OFFLINE_TRANSLATE_TIMEOUT_MS;
+  const operationTimeout = { ms: translateTimeoutMs, code: 'CHROME_OFFLINE_ERROR' } as const;
   const downloadWaitMs = deps.downloadWaitMs ?? DEFAULT_OFFLINE_DOWNLOAD_WAIT_MS;
   let stopGeneration = 0;
   const instances = new Map<string, ChromeTranslator>();
   const creatingPromises = new Map<string, Promise<ChromeTranslator>>();
+  const prewarmFailures = new Map<string, 'error' | 'unavailable'>();
+  const availabilityRequests = new Map<string, symbol>();
   const snapshots = new Map<string, OfflinePackSnapshot>();
   const listeners = new Set<(snapshot: OfflinePackSnapshot) => void>();
   let detectorInstance: ChromeLanguageDetector | null = null;
@@ -209,8 +233,13 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
     return null;
   }
 
+  function refreshAfterStaleCreate(lang: string): void {
+    if (!creatingPromises.has(lang) && !instances.has(lang)) void getAvailability(lang);
+  }
+
   function startCreate(lang: string, ctor: ChromeTranslatorConstructor): Promise<ChromeTranslator> {
     const gen = stopGeneration;
+    prewarmFailures.delete(lang);
     let promise: Promise<ChromeTranslator> | undefined;
     let creation: Promise<ChromeTranslator>;
     try {
@@ -231,6 +260,7 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
     promise = Promise.resolve(creation).then((instance) => {
       if (gen !== stopGeneration || creatingPromises.get(lang) !== promise) {
         safeDestroy(instance);
+        if (gen !== stopGeneration) refreshAfterStaleCreate(lang);
         return instance;
       }
       creatingPromises.delete(lang);
@@ -240,9 +270,13 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
       publish(lang, 'available', 100);
       return instance;
     }, (error: unknown) => {
-      if (creatingPromises.get(lang) === promise) {
+      if (gen !== stopGeneration) {
+        refreshAfterStaleCreate(lang);
+      } else if (creatingPromises.get(lang) === promise) {
         creatingPromises.delete(lang);
-        if (gen === stopGeneration) publish(lang, failureState(error));
+        const state = failureState(error);
+        if (state !== 'downloadable' && errorName(error) !== 'AbortError') prewarmFailures.set(lang, state);
+        publish(lang, state);
       }
       throw error;
     });
@@ -273,36 +307,49 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
     if (!ctor) return publish(lang, 'unsupported');
     const gen = stopGeneration;
     const previous = snapshots.get(lang);
+    const request = Symbol();
+    availabilityRequests.set(lang, request);
     let state: OfflinePackState;
     try {
-      state = await ctor.availability({ sourceLanguage: lang, targetLanguage: OFFLINE_TARGET_LANGUAGE });
+      state = await waitFor(
+        () => ctor.availability({ sourceLanguage: lang, targetLanguage: OFFLINE_TARGET_LANGUAGE }),
+        undefined, operationTimeout,
+      );
     } catch (error) {
       state = failureState(error);
     }
     const latest = activeSnapshot(lang) ?? snapshots.get(lang);
-    if (gen !== stopGeneration || latest !== previous) {
+    const isLatest = availabilityRequests.get(lang) === request;
+    if (isLatest) availabilityRequests.delete(lang);
+    if (gen !== stopGeneration || !isLatest || latest !== previous) {
       return latest ?? { sourceLanguage: lang, state: 'checking', progress: null };
     }
     return publish(lang, state, state === 'available' ? 100 : null);
   }
 
-  function acquireDetector(): Promise<ChromeLanguageDetector | null> {
+  function waitForChrome<T>(operation: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
+    const controller = new AbortController();
+    return waitFor(() => operation(controller.signal), signal, operationTimeout, () => controller.abort());
+  }
+
+  function acquireDetector(signal: AbortSignal): Promise<ChromeLanguageDetector | null> {
     if (detectorInstance) return Promise.resolve(detectorInstance);
     if (detectorPromise) return detectorPromise;
     const ctor = getLanguageDetectorCtor();
     if (!ctor?.availability) return Promise.resolve(null);
     const gen = stopGeneration;
     const pending = Promise.resolve().then(async () => {
-      if (gen !== stopGeneration || detectorPromise !== pending ||
-          await ctor.availability?.() !== 'available' ||
-          gen !== stopGeneration || detectorPromise !== pending) return null;
-      const instance = await ctor.create();
-      if (gen !== stopGeneration || detectorPromise !== pending) {
-        safeDestroy(instance);
-        return null;
-      }
-      detectorInstance = instance;
-      return instance;
+      if (gen !== stopGeneration || detectorPromise !== pending) return null;
+      const availability = await waitFor(() => ctor.availability?.() ?? Promise.resolve('unavailable'), signal, operationTimeout);
+      if (availability !== 'available' || gen !== stopGeneration || detectorPromise !== pending) return null;
+      return waitForChrome((childSignal) => ctor.create({ signal: childSignal }).then((instance) => {
+        if (childSignal.aborted || gen !== stopGeneration || detectorPromise !== pending) {
+          safeDestroy(instance);
+          return null;
+        }
+        detectorInstance = instance;
+        return instance;
+      }), signal);
     }).finally(() => {
       if (detectorPromise === pending) detectorPromise = null;
     });
@@ -317,10 +364,9 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
     if (analysis.preferred) return analysis.preferred;
     if (analysis.nonHanLetters === 0) return null;
     try {
-      const detector = await waitFor(acquireDetector, signal, { ms: translateTimeoutMs, code: 'CHROME_OFFLINE_ERROR' });
-      if (detector) {
-        const results = await waitFor(() => detector.detect(analysis.text, { signal }), signal,
-          { ms: translateTimeoutMs, code: 'CHROME_OFFLINE_ERROR' });
+      const detector = await waitFor(() => acquireDetector(signal), signal);
+      if (detector && detector === detectorInstance) {
+        const results = await waitForChrome((childSignal) => detector.detect(analysis.text, { signal: childSignal }), signal);
         for (const result of results) {
           const lang = normalizeLanguage(result.detectedLanguage);
           if (lang && (result.confidence ?? 0) >= 0.5) return lang;
@@ -341,7 +387,7 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
       const ctor = getTranslatorCtor();
       if (!ctor) throw new WaitInterrupted('CHROME_OFFLINE_UNAVAILABLE');
       const availability = await waitFor(
-        () => ctor.availability({ sourceLanguage: lang, targetLanguage: OFFLINE_TARGET_LANGUAGE }), signal,
+        () => ctor.availability({ sourceLanguage: lang, targetLanguage: OFFLINE_TARGET_LANGUAGE }), signal, operationTimeout,
       );
       if (signal.aborted || gen !== stopGeneration) throw new WaitInterrupted('CANCELLED');
       const ready = instances.get(lang);
@@ -350,6 +396,11 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
       if (!pending) {
         if (availability === 'unavailable') throw new WaitInterrupted('CHROME_OFFLINE_UNAVAILABLE');
         if (availability !== 'available' && !hasUserActivation()) {
+          const prewarmFailure = prewarmFailures.get(lang);
+          if (availability === 'downloadable' && prewarmFailure) {
+            prewarmFailures.delete(lang);
+            throw new WaitInterrupted(prewarmFailure === 'unavailable' ? 'CHROME_OFFLINE_UNAVAILABLE' : 'CHROME_OFFLINE_ERROR');
+          }
           throw new WaitInterrupted(availability === 'downloading' ? 'CHROME_OFFLINE_DOWNLOADING' : 'CHROME_OFFLINE_NEEDS_DOWNLOAD');
         }
         pending = startCreate(lang, ctor);
@@ -375,7 +426,7 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
   }
 
   async function translate(request: OfflineTranslateRequest, signal: AbortSignal): Promise<Result<TranslatedPost>> {
-    if (signal.aborted) return fail('CANCELLED');
+    if (signal.aborted || request.isSourceCurrent?.() === false) return fail('CANCELLED');
     const gen = stopGeneration;
     const segments = extractSourceDomSegments(request.textEl);
     let sourceLanguage: string | null = null;
@@ -384,7 +435,9 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
       if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
       if (!sourceLanguage) return fail('CHROME_OFFLINE_UNAVAILABLE');
       const lang = sourceLanguage;
-      if (!segments.some((segment) => segment.type === 'text' && canTranslate(segment.text, lang))) {
+      const pieces = segments.flatMap<TranslationPiece>((segment) =>
+        segment.type === 'text' ? splitPlainText(segment.text) : [segment]);
+      if (!pieces.some((piece) => piece.type === 'text' && !piece.protected && canTranslate(piece.text, lang))) {
         return fail('CHROME_OFFLINE_UNAVAILABLE', lang);
       }
       const translator = await acquireTranslator(lang, signal, gen);
@@ -399,7 +452,7 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
         return [start, codePointCursor];
       }
 
-      for (const segment of segments) {
+      for (const segment of pieces) {
         if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
         if (segment.type === 'newline') {
           append(segment.text);
@@ -413,11 +466,11 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
           } else {
             entities.urls.push({ indices: append(anchor.href), url: anchor.href, displayUrl: anchor.label });
           }
-        } else if (canTranslate(segment.text, lang)) {
-          const leadingWs = /^\s*/u.exec(segment.text)?.[0] ?? '';
-          const trailingWs = /\s*$/u.exec(segment.text)?.[0] ?? '';
-          const core = segment.text.slice(leadingWs.length, segment.text.length - trailingWs.length);
-          append(leadingWs + await translateLine(translator, core, signal) + trailingWs);
+        } else if (!segment.protected && canTranslate(segment.text, lang)) {
+          const start = segment.text.length - segment.text.trimStart().length;
+          const end = segment.text.trimEnd().length;
+          const core = segment.text.slice(start, end);
+          append(segment.text.slice(0, start) + await translateLine(translator, core, signal) + segment.text.slice(end));
         } else {
           append(segment.text);
         }
@@ -440,6 +493,8 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
     safeDestroy(detectorInstance);
     instances.clear();
     creatingPromises.clear();
+    prewarmFailures.clear();
+    availabilityRequests.clear();
     detectorInstance = null;
     detectorPromise = null;
     snapshots.clear();

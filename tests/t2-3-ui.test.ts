@@ -13,6 +13,7 @@ import { createSettingsModal, SETTINGS_HOST_ID } from '../src/content/settings-m
 import { initPopup } from '../src/popup/index.ts';
 import { SETTINGS_PANEL_CSS } from '../src/popup/panel-styles.ts';
 import { bindSettingsPanel, buildSettingsPanelElement, getSelectValue, setSelectValue } from '../src/popup/panel-ui.ts';
+import type { PanelStorageChangeListener } from '../src/popup/panel-ui.ts';
 import type { ContentCommandResponse } from '../src/shared/messages.ts';
 import { PRESET_OFFLINE_LANGUAGES } from '../src/shared/offline-languages.ts';
 import type {
@@ -76,10 +77,6 @@ function createFakeDoc(html = '<!doctype html><html><body></body></html>') {
   const doc = parsed.document as unknown as Document;
   const DomEvent = parsed.Event as unknown as typeof Event;
   return { doc, DomEvent };
-}
-
-function getModalRoot(host: HTMLElement): ParentNode {
-  return host.shadowRoot ?? host;
 }
 
 function findEl<T extends Element = HTMLElement>(root: ParentNode, selector: string): T {
@@ -175,12 +172,17 @@ test('popup.css stays byte-identical to SETTINGS_PANEL_CSS and meets Lumno / sec
   assert.match(SETTINGS_PANEL_CSS, /--lumno-radius-menu:\s*16px/);
   assert.match(SETTINGS_PANEL_CSS, /--lumno-radius-lg:\s*10px/);
   assert.match(SETTINGS_PANEL_CSS, /padding:\s*5px/);
+  assert.match(
+    SETTINGS_PANEL_CSS,
+    /\.number-input\.is-invalid:focus-visible[^{]*,\s*\.number-input\[aria-invalid="true"\]:focus-visible[^{]*\{\s*outline:\s*1\.5px solid var\(--lumno-color-error\);\s*outline-offset:\s*1px;\s*\}/,
+  );
 
   assert.match(settingsModalSource, /setAttribute\('closedby',\s*'any'\)/);
   assert.match(settingsModalSource, /'closedBy'\s+in\s+dialogCtor\.prototype/);
   assert.match(settingsModalSource, /if\s*\(!supportsClosedBy\)/);
-  assert.match(settingsModalSource, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
+  assert.match(settingsModalSource, /attachShadow\(\{\s*mode:\s*'closed'\s*\}\)/);
   assert.match(settingsModalSource, /showModal/);
+  assert.equal(/catch\s*\{\s*(?:\/\/[^\n]*\s*)*\}/.test(settingsModalSource), false);
 });
 
 test('createSettingsModal mounts lazily on documentElement, supports backdrop light-dismiss fallback and theme detection', async () => {
@@ -189,7 +191,10 @@ test('createSettingsModal mounts lazily on documentElement, supports backdrop li
   const mock = createMockOfflineController();
   let bodyBg = 'rgb(21, 32, 43)';
   let prefersDark = false;
+  let throwComputedStyle = false;
+  let throwMatchMedia = false;
   let shadowAttached = false;
+  let mountedRoot: ParentNode | null = null;
 
   const origCreateElement = doc.createElement.bind(doc);
   doc.createElement = ((tagName: string) => {
@@ -199,10 +204,10 @@ test('createSettingsModal mounts lazily on documentElement, supports backdrop li
         attachShadow?: (init: ShadowRootInit) => ShadowRoot;
       };
       hostEl.attachShadow = (init: ShadowRootInit) => {
-        assert.equal(init.mode, 'open');
+        assert.equal(init.mode, 'closed');
         shadowAttached = true;
         const shadowContainer = origCreateElement('div') as unknown as ShadowRoot;
-        Object.defineProperty(hostEl, 'shadowRoot', { value: shadowContainer, configurable: true });
+        Object.defineProperty(hostEl, 'shadowRoot', { value: null, configurable: true });
         return shadowContainer;
       };
     }
@@ -213,8 +218,17 @@ test('createSettingsModal mounts lazily on documentElement, supports backdrop li
   const modal = createSettingsModal(mock.controller, {
     doc,
     win: {
-      getComputedStyle: () => ({ backgroundColor: bodyBg }),
-      matchMedia: () => ({ matches: prefersDark }),
+      getComputedStyle: () => {
+        if (throwComputedStyle) throw new Error('style unavailable');
+        return { backgroundColor: bodyBg };
+      },
+      matchMedia: () => {
+        if (throwMatchMedia) throw new Error('matchMedia unavailable');
+        return { matches: prefersDark };
+      },
+    },
+    onMountRoot: (root) => {
+      mountedRoot = root;
     },
     sendMessage: (message) => handleMessage(message, area),
   });
@@ -232,10 +246,13 @@ test('createSettingsModal mounts lazily on documentElement, supports backdrop li
 
   const host = doc.documentElement.querySelector<HTMLElement>(`#${SETTINGS_HOST_ID}`);
   assert.ok(host);
+  assert.equal(host.shadowRoot, null);
+  assert.ok(mountedRoot);
+  assert.notEqual(mountedRoot, host);
   assert.equal(host.getAttribute('data-xat-ui'), 'true');
   assert.equal(host.parentElement, doc.documentElement);
 
-  const root = getModalRoot(host);
+  const root = mountedRoot;
   const styleEl = findEl(root, 'style');
   assert.equal(styleEl.textContent?.trim(), SETTINGS_PANEL_CSS.trim());
 
@@ -285,6 +302,16 @@ test('createSettingsModal mounts lazily on documentElement, supports backdrop li
   modal.open();
   assert.equal(dialog.getAttribute('data-theme'), 'dark');
 
+  // Throwing getComputedStyle / matchMedia safely fall back to light theme (G18/G19).
+  throwComputedStyle = true;
+  modal.open();
+  assert.equal(dialog.getAttribute('data-theme'), 'dark');
+  throwMatchMedia = true;
+  modal.open();
+  assert.equal(dialog.getAttribute('data-theme'), 'light');
+  throwComputedStyle = false;
+  throwMatchMedia = false;
+
   // When closedBy IS natively supported, fallback backdrop click listener is not attached.
   const nativeDoc = createFakeDoc();
   class NativeDialog {
@@ -292,14 +319,20 @@ test('createSettingsModal mounts lazily on documentElement, supports backdrop li
       return 'any';
     }
   }
+  let nativeRoot: ParentNode | null = null;
   const nativeModal = createSettingsModal(mock.controller, {
     doc: nativeDoc.doc,
     win: { HTMLDialogElement: NativeDialog },
+    onMountRoot: (nextRoot) => {
+      nativeRoot = nextRoot;
+    },
     sendMessage: (message) => handleMessage(message, area),
   });
   nativeModal.open();
   const nativeHost = findEl(nativeDoc.doc.documentElement, `#${SETTINGS_HOST_ID}`);
-  const nativeDialog = findEl<HTMLDialogElement>(getModalRoot(nativeHost), 'dialog.xat-modal-dialog');
+  assert.equal(nativeHost.shadowRoot, null);
+  assert.ok(nativeRoot);
+  const nativeDialog = findEl<HTMLDialogElement>(nativeRoot, 'dialog.xat-modal-dialog');
   nativeDialog.getBoundingClientRect = () =>
     ({ left: 100, top: 100, width: 368, height: 340, right: 468, bottom: 440, x: 100, y: 100, toJSON: () => ({}) });
   const ignoredOutside = new nativeDoc.DomEvent('click', { bubbles: true }) as unknown as MouseEvent;
@@ -342,9 +375,13 @@ test('closing settings modal preserves shared offline download and reopening syn
 
   const adapter = createChromeOfflineAdapter({ getTranslatorCtor: () => ctor });
   const { area } = createMemoryStorage({ [STORAGE_KEYS.ENABLED]: true, [STORAGE_KEYS.BATCH_SIZE]: 20 });
+  let mountedRoot: ParentNode | null = null;
   const modal = createSettingsModal(adapter, {
     doc,
     win: null,
+    onMountRoot: (nextRoot) => {
+      mountedRoot = nextRoot;
+    },
     sendMessage: (message) => handleMessage(message, area),
   });
 
@@ -352,7 +389,9 @@ test('closing settings modal preserves shared offline download and reopening syn
   await settle();
 
   const host = findEl(doc.documentElement, `#${SETTINGS_HOST_ID}`);
-  const root = getModalRoot(host);
+  assert.equal(host.shadowRoot, null);
+  assert.ok(mountedRoot);
+  const root: ParentNode = mountedRoot;
   const badge = findEl(root, '#offline-pack-status');
   const btn = findEl<HTMLButtonElement>(root, '#offline-download-btn');
   const progressWrap = findEl(root, '#offline-pack-progress-wrap');
@@ -646,6 +685,20 @@ test('standalone initPopup disposes local Translator pool on pagehide and keeps 
 
 test('createContentController default modal wiring toggles via TOGGLE_SETTINGS_PANEL and survives stop()', async () => {
   const { doc, DomEvent } = createFakeDoc();
+  let capturedShadowRoot: ShadowRoot | null = null;
+  const origCreateElement = doc.createElement.bind(doc);
+  doc.createElement = ((tagName: string) => {
+    const el = origCreateElement(tagName);
+    if (tagName.toLowerCase() === 'div' && typeof el.attachShadow === 'function') {
+      const origAttachShadow = el.attachShadow.bind(el);
+      el.attachShadow = (init: ShadowRootInit) => {
+        assert.equal(init.mode, 'closed');
+        capturedShadowRoot = origAttachShadow(init);
+        return capturedShadowRoot;
+      };
+    }
+    return el;
+  }) as Document['createElement'];
   const win = new EventTarget();
   const received: ContentCommandResponse[] = [];
   type RuntimeListener = Parameters<NonNullable<ContentControllerDeps['addRuntimeMessageListener']>>[0];
@@ -689,16 +742,18 @@ test('createContentController default modal wiring toggles via TOGGLE_SETTINGS_P
   await settle();
   const host = doc.documentElement.querySelector<HTMLElement>(`#${SETTINGS_HOST_ID}`);
   assert.ok(host);
-  const dialog = findEl<HTMLDialogElement>(getModalRoot(host), 'dialog.xat-modal-dialog');
+  assert.equal(host.shadowRoot, null);
+  const modalRoot: ParentNode = capturedShadowRoot ?? host;
+  const dialog = findEl<HTMLDialogElement>(modalRoot, 'dialog.xat-modal-dialog');
   assert.equal(dialog.hasAttribute('open'), true);
-  assert.equal(findEl(getModalRoot(host), '#offline-pack-status').textContent, '暂不可用');
+  assert.equal(findEl(modalRoot, '#offline-pack-status').textContent, '暂不可用');
 
   // Stopping translation (master switch off) MUST NOT unmount the modal or disable toggle control.
   controller.stop();
   assert.equal(host.isConnected, true);
   assert.equal(dialog.hasAttribute('open'), true);
 
-  const toggle = findEl<HTMLInputElement>(getModalRoot(host), '#master-toggle');
+  const toggle = findEl<HTMLInputElement>(modalRoot, '#master-toggle');
   assert.equal(toggle.disabled, false);
   toggle.checked = false;
   toggle.dispatchEvent(new DomEvent('change', { bubbles: true }));
@@ -717,4 +772,238 @@ test('createContentController default modal wiring toggles via TOGGLE_SETTINGS_P
     { ok: true, open: false },
     { ok: true, open: true },
   ]);
+});
+
+test('syncOfflinePack still queries getAvailability when cached snapshot is downloading (G22)', async () => {
+  const { doc } = createFakeDoc();
+  const panel = buildSettingsPanelElement(doc, { mode: 'modal' });
+  doc.body.append(panel);
+
+  const availabilityCalls: string[] = [];
+  const gates: Array<ReturnType<typeof deferred<OfflinePackSnapshot>>> = [];
+  const mock = createMockOfflineController({
+    getAvailability(lang) {
+      availabilityCalls.push(lang);
+      const gate = deferred<OfflinePackSnapshot>();
+      gates.push(gate);
+      return gate.promise;
+    },
+  });
+  mock.snapshots.set('en', { sourceLanguage: 'en', state: 'downloading', progress: 55 });
+
+  const handle = await bindSettingsPanel(panel, {
+    mode: 'modal',
+    offlinePacks: mock.controller,
+    sendMessage: async (message) =>
+      message.type === 'GET_ENABLED' ? { ok: true, enabled: true } : { ok: true, batchSize: 20 },
+  });
+
+  const badge = findEl(panel, '#offline-pack-status');
+  const progressText = findEl(panel, '#offline-pack-progress-text');
+
+  // Immediately displays cached 55% downloading state without flicker while checking live availability.
+  assert.equal(badge.textContent, '下载中…');
+  assert.equal(progressText.textContent, '55%');
+  assert.deepEqual(availabilityCalls, ['en']);
+
+  // Live availability confirms cross-tab download completed.
+  gates[0].resolve({ sourceLanguage: 'en', state: 'available', progress: 100 });
+  await settle();
+  assert.equal(badge.textContent, '已就绪');
+
+  // Re-check downloading snapshot where a live subscribe event supersedes a slow stale getAvailability.
+  mock.snapshots.set('en', { sourceLanguage: 'en', state: 'downloading', progress: 20 });
+  const refreshing = handle.refresh();
+  assert.deepEqual(availabilityCalls, ['en', 'en']);
+  assert.equal(progressText.textContent, '20%');
+
+  mock.emit({ sourceLanguage: 'en', state: 'downloading', progress: 80 });
+  gates[1].resolve({ sourceLanguage: 'en', state: 'downloadable', progress: null });
+  await refreshing;
+  assert.equal(badge.textContent, '下载中…');
+  assert.equal(progressText.textContent, '80%');
+
+  handle.dispose();
+});
+
+test('standalone initPopup refreshes settings and offline pack on window focus and unbinds on pagehide (G02/G21)', async () => {
+  const { doc } = createFakeDoc(popupHtml);
+  const winTarget = new EventTarget();
+  const { area } = createMemoryStorage({ [STORAGE_KEYS.ENABLED]: true, [STORAGE_KEYS.BATCH_SIZE]: 20 });
+  let availabilityChecks = 0;
+  let currentPackState: OfflinePackSnapshot = { sourceLanguage: 'en', state: 'downloading', progress: 30 };
+
+  const mock = createMockOfflineController({
+    async getAvailability(sourceLanguage) {
+      availabilityChecks += 1;
+      return { ...currentPackState, sourceLanguage };
+    },
+  });
+  mock.snapshots.set('en', currentPackState);
+
+  let readMessages = 0;
+  await initPopup({
+    doc,
+    win: winTarget as unknown as Window,
+    offlinePacks: mock.controller,
+    sendMessage(message) {
+      if (message.type === 'GET_ENABLED' || message.type === 'GET_BATCH_SIZE') {
+        readMessages += 1;
+      }
+      return handleMessage(message, area);
+    },
+  });
+  await settle();
+
+  const toggle = findEl<HTMLInputElement>(doc, '#master-toggle');
+  const batchInput = findEl<HTMLInputElement>(doc, '#batch-size-input');
+  const badge = findEl(doc, '#offline-pack-status');
+  assert.equal(toggle.checked, true);
+  assert.equal(batchInput.value, '20');
+  assert.equal(badge.textContent, '下载中…');
+  assert.equal(availabilityChecks, 1);
+
+  await area.set({ [STORAGE_KEYS.ENABLED]: false, [STORAGE_KEYS.BATCH_SIZE]: 45 });
+  currentPackState = { sourceLanguage: 'en', state: 'available', progress: 100 };
+
+  winTarget.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(toggle.checked, false);
+  assert.equal(batchInput.value, '45');
+  assert.equal(badge.textContent, '已就绪');
+  assert.equal(availabilityChecks, 2);
+
+  const readsBeforeHide = readMessages;
+  winTarget.dispatchEvent(new Event('pagehide'));
+  winTarget.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(readMessages, readsBeforeHide);
+  assert.equal(availabilityChecks, 2);
+});
+
+test('panel syncs cross-panel storage.onChanged and dispatches SET_BATCH_SIZE when reverting to old value (G23)', async () => {
+  const { doc, DomEvent } = createFakeDoc(popupHtml);
+  const { area, rows } = createMemoryStorage({ [STORAGE_KEYS.ENABLED]: true, [STORAGE_KEYS.BATCH_SIZE]: 20 });
+  const storageListeners = new Set<PanelStorageChangeListener>();
+  const sentBatchSizes: number[] = [];
+
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    addStorageChangeListener: (listener) => {
+      storageListeners.add(listener);
+    },
+    removeStorageChangeListener: (listener) => {
+      storageListeners.delete(listener);
+    },
+    sendMessage(message) {
+      if (message.type === 'SET_BATCH_SIZE') {
+        sentBatchSizes.push(message.batchSize);
+      }
+      return handleMessage(message, area);
+    },
+  });
+
+  assert.equal(storageListeners.size, 1);
+  const emitStorage = (changes: Record<string, { newValue?: unknown }>, areaName = 'local') => {
+    for (const listener of storageListeners) {
+      listener(changes, areaName);
+    }
+  };
+
+  const toggle = findEl<HTMLInputElement>(doc, '#master-toggle');
+  const status = findEl(doc, '#status-text');
+  const batchInput = findEl<HTMLInputElement>(doc, '#batch-size-input');
+  const batchFeedback = findEl(doc, '#batch-size-feedback');
+
+  // Non-local area and invalid batch sizes are ignored.
+  emitStorage({ [STORAGE_KEYS.ENABLED]: { newValue: false }, [STORAGE_KEYS.BATCH_SIZE]: { newValue: 50 } }, 'sync');
+  emitStorage({ [STORAGE_KEYS.BATCH_SIZE]: { newValue: 0 } }, 'local');
+  assert.equal(toggle.checked, true);
+  assert.equal(batchInput.value, '20');
+
+  // Cross-panel update in idle state updates toggle and batch input.
+  await area.set({ [STORAGE_KEYS.ENABLED]: false, [STORAGE_KEYS.BATCH_SIZE]: 35 });
+  emitStorage({ [STORAGE_KEYS.ENABLED]: { newValue: false }, [STORAGE_KEYS.BATCH_SIZE]: { newValue: 35 } });
+  assert.equal(toggle.checked, false);
+  assert.equal(status.textContent, '已暂停（页面已还原原文）');
+  assert.equal(batchInput.value, '35');
+  assert.equal(batchFeedback.textContent, '当前生效：每批最多 35 条（对后续新批次生效）');
+
+  // Typing old value 20 must NOT be skipped as unchanged.
+  batchInput.value = '20';
+  batchInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  await settle();
+  assert.deepEqual(sentBatchSizes, [20]);
+  assert.equal(rows.get(STORAGE_KEYS.BATCH_SIZE), 20);
+  assert.equal(batchFeedback.textContent, '已保存：每批最多 20 条（对后续新批次生效）');
+
+  // During active invalid input, cross-panel update keeps typed value but refreshes lastValidBatchSize & suffix.
+  batchInput.value = '0';
+  batchInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  await area.set({ [STORAGE_KEYS.BATCH_SIZE]: 35 });
+  emitStorage({ [STORAGE_KEYS.BATCH_SIZE]: { newValue: 35 } });
+  assert.equal(batchInput.value, '0');
+  assert.equal(batchInput.getAttribute('aria-invalid'), 'true');
+  assert.match(String(batchFeedback.textContent), /当前仍沿用 35 条/);
+
+  batchInput.value = '20';
+  batchInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  await settle();
+  assert.deepEqual(sentBatchSizes, [20, 20]);
+  assert.equal(rows.get(STORAGE_KEYS.BATCH_SIZE), 20);
+
+  handle.dispose();
+  assert.equal(storageListeners.size, 0);
+});
+
+test('bindSettingsPanel repairs drifted offline language options against PRESET_OFFLINE_LANGUAGES (G25)', async () => {
+  // Preserves valid selection ('ja') when options are truncated / drifted.
+  const first = createFakeDoc(popupHtml);
+  const firstSelect = findEl<HTMLSelectElement>(first.doc, '#offline-lang-select');
+  while (firstSelect.firstChild) firstSelect.firstChild.remove();
+  for (const [code, text] of [['en', 'Old English'], ['ja', 'Old Japanese']] as const) {
+    const opt = first.doc.createElement('option');
+    opt.value = code;
+    opt.textContent = text;
+    firstSelect.append(opt);
+  }
+  setSelectValue(firstSelect, 'ja');
+
+  const firstHandle = await bindSettingsPanel(first.doc, {
+    mode: 'window',
+    offlinePacks: null,
+    sendMessage: async (message) =>
+      message.type === 'GET_ENABLED' ? { ok: true, enabled: true } : { ok: true, batchSize: 20 },
+  });
+  assert.deepEqual(
+    Array.from(firstSelect.options).map((o) => o.value),
+    PRESET_OFFLINE_LANGUAGES.map((l) => l.code),
+  );
+  assert.equal(firstSelect.options[0].textContent, '英语 (en) → 简中');
+  assert.equal(getSelectValue(firstSelect), 'ja');
+  firstHandle.dispose();
+
+  // Falls back unknown selection ('it') to 'en'.
+  const second = createFakeDoc(popupHtml);
+  const secondSelect = findEl<HTMLSelectElement>(second.doc, '#offline-lang-select');
+  while (secondSelect.firstChild) secondSelect.firstChild.remove();
+  const unknownOpt = second.doc.createElement('option');
+  unknownOpt.value = 'it';
+  unknownOpt.textContent = '意大利语 (it) → 简中';
+  unknownOpt.selected = true;
+  secondSelect.append(unknownOpt);
+
+  const secondHandle = await bindSettingsPanel(second.doc, {
+    mode: 'window',
+    offlinePacks: null,
+    sendMessage: async (message) =>
+      message.type === 'GET_ENABLED' ? { ok: true, enabled: true } : { ok: true, batchSize: 20 },
+  });
+  assert.deepEqual(
+    Array.from(secondSelect.options).map((o) => o.value),
+    PRESET_OFFLINE_LANGUAGES.map((l) => l.code),
+  );
+  assert.equal(getSelectValue(secondSelect), 'en');
+  secondHandle.dispose();
 });

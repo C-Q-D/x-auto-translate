@@ -58,7 +58,7 @@ export interface TranslationCacheStore {
   ): Promise<Map<string, TranslationCacheEntry>>;
   set(
     entry: Omit<TranslationCacheEntry, 'schemaVersion' | 'createdAt' | 'updatedAt'>,
-  ): Promise<'written' | 'skipped_llm_priority'>;
+  ): Promise<'written' | 'skipped_llm_priority' | 'skipped_full_priority'>;
   delete(tweetId: string): Promise<void>;
   cleanupExpiredAndEvict(): Promise<CacheCleanupResult>;
 }
@@ -161,6 +161,14 @@ export function isSourceCompatible(entry: TranslationCacheEntry, current: Source
   const shortPreview = entry.sourceTruncated ? entry.sourcePreview : current.sourcePreview;
   const fullPreview = entry.sourceTruncated ? current.sourcePreview : entry.sourcePreview;
   return Array.from(shortPreview).length >= 20 && fullPreview.startsWith(shortPreview);
+}
+
+export function preservesFullTranslation(
+  existing: TranslationCacheEntry,
+  incoming: Pick<TranslationCacheEntry, 'tier' | 'provider' | 'sourceTruncated'>,
+): boolean {
+  return !existing.sourceTruncated && incoming.sourceTruncated &&
+    incoming.tier === 'free' && incoming.provider !== 'x-native';
 }
 
 function emptyCleanupResult(): CacheCleanupResult {
@@ -309,6 +317,7 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
       const existing = isValidCacheEntry(previous, entry.tweetId) &&
         !isEntryExpired(previous, nowMs, ttlMs) && isSourceCompatible(previous, entry) ? previous : null;
       if (existing?.tier === 'llm' && entry.tier === 'free') return 'skipped_llm_priority';
+      if (existing && preservesFullTranslation(existing, entry)) return 'skipped_full_priority';
 
       const record: TranslationCacheEntry = {
         ...entry,
