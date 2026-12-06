@@ -343,7 +343,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (cached) {
       mountCachedTranslation(textEl, cached);
     } else {
-      if (failedError.code === 'CHROME_OFFLINE_NEEDS_DOWNLOAD' || failedError.code === 'CHROME_OFFLINE_DOWNLOADING') {
+      if (failedError.code === 'CHROME_OFFLINE_NEEDS_DOWNLOAD' || failedError.code === 'CHROME_OFFLINE_DOWNLOADING' ||
+          (failedError.code === 'CHROME_OFFLINE_ERROR' && failedError.offlineStage === 'download')) {
         const resolveCurrentLanguage = () => freeTierTranslator.resolveOfflineSourceLanguageSync(textEl, candidate.lang);
         const sourceLanguage = failedSourceHash === source.sourceHash
           ? failedError.sourceLanguage ?? resolveCurrentLanguage()
@@ -381,24 +382,33 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     };
 
     void (async () => {
-      let activeTextEl: HTMLElement | undefined;
+      let activeTextEl = textEl;
       let activeArticle: Element | null = null;
       let sourceInvalid = false;
+      function findCurrentTarget(): HTMLElement | undefined {
+        if (matchesTweetSource(tweetId, activeTextEl, source)) return activeTextEl;
+        return [...targets].find((targetEl) => matchesTweetSource(tweetId, targetEl, source));
+      }
       function isSourceCurrent(): boolean {
-        if (activeTextEl && matchesTweetSource(tweetId, activeTextEl, source)) return true;
+        const current = findCurrentTarget();
+        if (current) {
+          activeTextEl = current;
+          activeArticle = current.closest(ARTICLE_SELECTOR);
+          return true;
+        }
         sourceInvalid = true;
         return false;
       }
       const result = await queue.enqueue<FreeTierTranslation>(
         (signal) => {
-          activeTextEl = [...targets].find((targetEl) => matchesTweetSource(tweetId, targetEl, source));
-          if (!activeTextEl) {
-            sourceInvalid = true;
+          if (!isSourceCurrent()) {
             return Promise.resolve(errResult('CANCELLED', 'Translation source changed'));
           }
-          activeArticle = activeTextEl.closest(ARTICLE_SELECTOR);
           return freeTierTranslator.translate({
-            tweetId, textEl: activeTextEl, lang: activeTextEl.getAttribute('lang'), isSourceCurrent,
+            tweetId,
+            get textEl() { return activeTextEl; },
+            get lang() { return activeTextEl.getAttribute('lang'); },
+            isSourceCurrent,
           }, signal);
         },
         {
@@ -411,6 +421,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         return;
       }
       let translatedEntry: TranslationCacheEntry | undefined;
+      let targetSnapshot: HTMLElement[] | undefined;
       if (result.ok) {
         const nowMs = nowFn();
         const { provider, translated } = result.data;
@@ -424,13 +435,38 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         translatedEntry = record;
         if (provider !== 'chrome-offline' || isSourceCurrent()) {
           translatedEntry = setMemoryCache(record);
-          void persistentCache?.set(entry).catch((err) => warnCacheFailure(tweetId, 'set', err));
+          const cache = persistentCache;
+          void cache?.set(entry).then(async (outcome) => {
+            if ((outcome !== 'skipped_full_priority' && outcome !== 'skipped_llm_priority') || !isCurrentRun(runGeneration)) return;
+            const preferred = await cache.get(tweetId, source).catch((err) => {
+              warnCacheFailure(tweetId, 'get', err);
+              return null;
+            });
+            if (!preferred || !isCurrentRun(runGeneration) || !canUseCachedEntry(preferred, source)) return;
+            const previous = translatedEntry;
+            const upgraded = setMemoryCache(preferred);
+            translatedEntry = upgraded;
+            const renderedTargets = targetSnapshot;
+            if (!renderedTargets || previous === upgraded) return;
+            scheduleFrame(() => {
+              if (!isCurrentRun(runGeneration)) return;
+              for (const targetEl of renderedTargets) {
+                if (!matchesTweetSource(tweetId, targetEl, source) || targetEl.style.display !== 'none' ||
+                    mountedCacheMeta.get(targetEl) !== previous) continue;
+                const sibling = targetEl.nextElementSibling;
+                if (sibling?.getAttribute('data-xat-root') === tweetId && sibling.getAttribute('data-xat-state') === 'translated') {
+                  mountCacheEntry(targetEl, upgraded);
+                }
+              }
+            });
+          }).catch((err) => warnCacheFailure(tweetId, 'set', err));
         }
       } else if (result.error.code !== 'CANCELLED') {
         const context: Record<string, unknown> = { tweetId, code: result.error.code };
         if (result.error.httpStatus !== undefined) context.httpStatus = result.error.httpStatus;
         if (result.error.sourceLanguage !== undefined) context.sourceLanguage = result.error.sourceLanguage;
         if (result.error.fallbackFromCode !== undefined) context.fallbackFromCode = result.error.fallbackFromCode;
+        if (result.error.offlineStage !== undefined) context.offlineStage = result.error.offlineStage;
         warnFn('[x-auto-translate] translation failed', context);
       }
 
@@ -438,7 +474,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         const expandedArticles = new Set<Element>();
         try {
           if (!isCurrentRun(runGeneration)) return;
-          for (const targetEl of targets) {
+          targetSnapshot = [...targets];
+          for (const targetEl of targetSnapshot) {
             if (!matchesTweetSource(tweetId, targetEl, source)) {
               clearTargetLoading(tweetId, targetEl);
               if (source.sourceTruncated) {

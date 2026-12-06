@@ -11,7 +11,7 @@ import {
   DEFAULT_OFFLINE_TRANSLATE_TIMEOUT_MS,
 } from '../src/content/chrome-offline-adapter.ts';
 import type { ChromeOfflineAdapterDeps } from '../src/content/chrome-offline-adapter.ts';
-import { extractFeedCandidate, isChineseDominant } from '../src/content/extractor.ts';
+import { extractAnalyzableText, extractFeedCandidate, isChineseDominant } from '../src/content/extractor.ts';
 import { extractCanonicalSourceText, extractPlainComparableText, extractSourceDomSegments } from '../src/content/format-guard.ts';
 import { createFreeTierTranslator } from '../src/content/free-tier-translator.ts';
 import type { FreeTierTranslateRequest } from '../src/content/free-tier-translator.ts';
@@ -66,11 +66,12 @@ function held<T>() {
   return { resolve, reject, promise };
 }
 
-function expectError<T>(result: Result<T>, code: ErrorCode, sourceLanguage?: string): void {
+function expectError<T>(result: Result<T>, code: ErrorCode, sourceLanguage?: string) {
   assert.equal(result.ok, false);
   if (result.ok) assert.fail('Expected a structured failure');
   assert.equal(result.error.code, code);
   assert.equal(result.error.sourceLanguage, sourceLanguage);
+  return result.error;
 }
 
 function buildAdapter(ctor?: ChromeTranslatorConstructor, extra: ChromeOfflineAdapterDeps = {}) {
@@ -353,8 +354,13 @@ test('source language strips anchors and noise, overrides mislabeled strong scri
   assert.equal(mixed.data.text, '中文\nENGLISH');
   post.textEl.textContent = '只有漢字';
   expectError(await translatingAdapter.translate({ ...post, lang: 'en' }, signal()), 'CHROME_OFFLINE_UNAVAILABLE', 'en');
-  const japanese = await translatingAdapter.translate({ ...post, lang: 'ja' }, signal());
+  post.textEl.textContent = '東京へ';
+  const candidate = extractFeedCandidate(post.article);
+  assert.ok(candidate);
+  assert.equal(candidate.lang, 'en');
+  const japanese = await translatingAdapter.translate(candidate, signal());
   assert.ok(japanese.ok);
+  assert.equal(japanese.data.text, '東京へ');
   assert.deepEqual(checked, ['en', 'ja']);
 });
 
@@ -416,6 +422,36 @@ test('plain tags and URLs keep their spelling and entity offsets while email sta
   expectError(await adapter.translate(post, signal()), 'CHROME_OFFLINE_UNAVAILABLE', 'en');
 });
 
+test('language analysis separates DOM boundaries and strips East Asian tags without cutting emails', async () => {
+  const post = loadPost();
+  for (const [html, analyzable, eligible] of [
+    ['<br>#中文话题', '#中文话题', false],
+    ['Great<img alt="👍">#人工智能', 'Great #人工智能', true],
+    ['好美<a href="/SamplePartner">@SamplePartner</a>', '好美 @SamplePartner', false],
+    ['好美@SamplePartner', '好美@SamplePartner', false],
+    ['Great<br>#人工智能', 'Great #人工智能', true],
+    ['Read<a href="https://t.co/Case">omitted</a>today', 'Read today', true],
+    ['Read<a href="/SamplePartner">@SamplePartner</a>today', 'Read @SamplePartner today', true],
+  ] as const) {
+    post.textEl.innerHTML = html;
+    assert.equal(extractAnalyzableText(post.textEl), analyzable);
+    assert.equal(extractFeedCandidate(post.article) !== null, eligible, html);
+  }
+  const inputs: string[] = [];
+  post.textEl.textContent = '好美@SamplePartner and #人工智能 with A@B.com foo#bar C#12';
+  const adapter = buildAdapter({
+    availability: async () => 'available',
+    create: async () => ({ translate: async (input) => {
+      inputs.push(input);
+      return input.toLowerCase();
+    } }),
+  });
+  const result = await adapter.translate(post, signal());
+  assert.ok(result.ok);
+  assert.deepEqual(inputs, ['and', 'with A@B.com foo#bar C#12']);
+  assert.equal(result.data.text, '好美@SamplePartner and #人工智能 with a@b.com foo#bar c#12');
+});
+
 test('whitespace-only lines retain paragraph spacing and preserve indentation on the next line', async () => {
   const post = loadPost();
   post.textEl.textContent = 'Hello\n  \nWorld\n  Again';
@@ -425,6 +461,24 @@ test('whitespace-only lines retain paragraph spacing and preserve indentation on
   assert.deepEqual(Array.from(root.querySelectorAll('[data-xat-paragraph]'), (node) =>
     Array.from(node.querySelectorAll('[data-xat-line]'), (line) => line.textContent)),
   [['Hello'], ['World', '  Again']]);
+});
+
+test('a missing Twemoji at the end of the second paragraph returns after a whitespace-only break', async () => {
+  const post = loadPost();
+  post.textEl.innerHTML = 'First paragraph.\n  \nSecond paragraph.<img alt="👍" src="https://abs-0.twimg.com/emoji/v2/svg/1f44d.svg">';
+  const adapter = buildAdapter({
+    availability: async () => 'available',
+    create: async () => ({ translate: async (input) => input.replace('👍', '') }),
+  });
+  const result = await adapter.translate(post, signal());
+  assert.ok(result.ok);
+  assert.doesNotMatch(result.data.text, /👍/u);
+  const root = mountTranslation(post.textEl, result.data);
+  const [first, second] = root.querySelectorAll('[data-xat-paragraph]');
+  assert.ok(first && second);
+  assert.equal(root.querySelectorAll('[data-xat-paragraph]').length, 2);
+  assert.equal(first.querySelector('img'), null);
+  assert.equal(find(second, '[data-xat-line]').lastElementChild?.getAttribute('alt'), '👍');
 });
 
 test('LanguageDetector only creates when available and reuses the first confident eligible result', async () => {
@@ -488,7 +542,8 @@ test('stalled availability is bounded for translator packs, queued posts, and de
     create: async () => { creates += 1; return { translate: async (input) => input }; },
   }, { translateTimeoutMs: 10 });
   const status = offline.getAvailability('en');
-  expectError(await offline.translate(post, signal()), 'CHROME_OFFLINE_ERROR', 'en');
+  const timeout = expectError(await offline.translate(post, signal()), 'CHROME_OFFLINE_ERROR', 'en');
+  assert.equal(timeout.offlineStage, 'availability');
   assert.deepEqual(await status, { sourceLanguage: 'en', state: 'error', progress: null });
   assert.equal(creates, 0);
   availability.resolve('available');
@@ -528,6 +583,49 @@ test('stalled availability is bounded for translator packs, queued posts, and de
   detectorAvailability.resolve('available');
   await settle();
   assert.equal(detectorCreates, 0);
+});
+
+test('translation and detector availability probes remain shared until the browser settles them', { timeout: 2000 }, async () => {
+  const post = loadPost();
+  const stuckTranslator = held<'available'>();
+  let translatorProbes = 0;
+  const offline = buildAdapter({
+    availability: () => ++translatorProbes === 1 ? stuckTranslator.promise : Promise.resolve('available'),
+    create: async () => ({ translate: async (input) => input }),
+  }, { translateTimeoutMs: 10 });
+  for (const tweetId of [post.tweetId, '1000000000000000413', '1000000000000000414']) {
+    const result = await offline.translate({ ...post, tweetId }, signal());
+    assert.equal(expectError(result, 'CHROME_OFFLINE_ERROR', 'en').offlineStage, 'availability');
+  }
+  assert.equal(translatorProbes, 1);
+  stuckTranslator.reject(new Error('Browser settled the old probe after callers had timed out'));
+  await settle();
+  assert.ok((await offline.translate(post, signal())).ok);
+  assert.equal(translatorProbes, 2);
+
+  const stuckDetector = held<'available'>();
+  let detectorProbes = 0;
+  let detectorCreates = 0;
+  const detected = buildAdapter(undefined, {
+    translateTimeoutMs: 10,
+    getLanguageDetectorCtor: () => ({
+      availability: () => ++detectorProbes === 1 ? stuckDetector.promise : Promise.resolve('available'),
+      create: async () => {
+        detectorCreates += 1;
+        return { detect: async () => [{ detectedLanguage: 'fr', confidence: 1 }] };
+      },
+    }),
+  });
+  for (const tweetId of [post.tweetId, '1000000000000000413', '1000000000000000414']) {
+    assert.ok((await detected.translate({ ...post, tweetId, lang: 'und' }, signal())).ok);
+  }
+  assert.equal(detectorProbes, 1);
+  assert.equal(detectorCreates, 0);
+  stuckDetector.resolve('available');
+  await settle();
+  assert.ok((await detected.translate({ ...post, lang: 'und' }, signal())).ok);
+  assert.equal(detectorProbes, 2);
+  assert.equal(detectorCreates, 1);
 });
 
 test('detector create and detect abort their own signals on timeout and external cancellation', { timeout: 2000 }, async () => {
@@ -708,7 +806,8 @@ test('line timeout and cancellation settle even if Chrome ignores AbortSignal, w
     } }),
   };
   const timed = buildAdapter(stalledCtor, { translateTimeoutMs: 15 });
-  expectError(await timed.translate(post, signal()), 'CHROME_OFFLINE_ERROR', 'en');
+  const timeout = expectError(await timed.translate(post, signal()), 'CHROME_OFFLINE_ERROR', 'en');
+  assert.equal(timeout.offlineStage, 'translate');
   assert.equal(callSignal?.aborted, true);
   const cancellable = buildAdapter(stalledCtor, { translateTimeoutMs: 0 });
   const outer = new AbortController();
@@ -724,7 +823,8 @@ test('line timeout and cancellation settle even if Chrome ignores AbortSignal, w
     availability: async () => 'available',
     create: async () => ({ translate: async () => ' \r\n ' }),
   });
-  expectError(await empty.translate(post, signal()), 'CHROME_OFFLINE_ERROR', 'en');
+  const blank = expectError(await empty.translate(post, signal()), 'CHROME_OFFLINE_ERROR', 'en');
+  assert.equal(blank.offlineStage, 'translate');
 });
 
 test('stop destroys live and late instances and refreshes download state without touching new generation', async () => {
@@ -813,7 +913,8 @@ test('create rejections publish the corresponding download state and leave the p
         return Promise.resolve({ translate: async (text) => text });
       },
     });
-    expectError(await adapter.translate(post, signal()), code, 'en');
+    const error = expectError(await adapter.translate(post, signal()), code, 'en');
+    assert.equal(error.offlineStage, code === 'CHROME_OFFLINE_ERROR' ? 'download' : undefined);
     assert.equal(adapter.getSnapshot('en')?.state, state);
     assert.equal(adapter.startDownload('en').state, 'downloading');
     await settle();
@@ -837,9 +938,11 @@ test('a failed prewarm is reported once when availability still says downloadabl
         throw new DOMException('Download failed before queued translation started', name);
       },
     });
+    if (name === 'OperationError') offline.startDownload('en');
     offline.prewarm('en');
     await settle();
-    expectError(await offline.translate(post, signal()), code, 'en');
+    const error = expectError(await offline.translate(post, signal()), code, 'en');
+    assert.equal(error.offlineStage, code === 'CHROME_OFFLINE_ERROR' ? 'download' : undefined);
     expectError(await offline.translate(post, signal()), 'CHROME_OFFLINE_NEEDS_DOWNLOAD', 'en');
     assert.equal(creates, 1);
     offline.prewarm('en');
@@ -849,37 +952,68 @@ test('a failed prewarm is reported once when availability still says downloadabl
   }
 });
 
+test('failed settings downloads keep their panel error without contaminating the next post', async () => {
+  const post = loadPost();
+  let availability: 'downloadable' | 'available' = 'downloadable';
+  const offline = buildAdapter({
+    availability: async () => availability,
+    create: async () => { throw new DOMException('Download failed from settings', 'OperationError'); },
+  });
+  offline.startDownload('en');
+  await settle();
+  const failure = offline.getSnapshot('en');
+  assert.equal(failure?.state, 'error');
+  assert.equal(await offline.getAvailability('en'), failure);
+  assert.equal(offline.getSnapshot('en'), failure);
+  assert.equal(expectError(await offline.translate(post, signal()), 'CHROME_OFFLINE_NEEDS_DOWNLOAD', 'en').offlineStage, undefined);
+  availability = 'available';
+  assert.equal((await offline.getAvailability('en')).state, 'available');
+  assert.equal(offline.getSnapshot('en')?.state, 'available');
+});
+
 test('late cancelled-generation downloads refresh state after resolving or rejecting', async (t) => {
   for (const outcome of ['resolve', 'reject'] as const) {
-    await t.test(outcome, async () => {
-      const late = held<ChromeTranslator>();
-      const staleAvailability = held<'downloading'>();
-      let probes = 0;
-      let destroys = 0;
-      const offline = buildAdapter({
-        availability: () => ++probes === 1 ? staleAvailability.promise : Promise.resolve('available'),
-        create: () => late.promise,
+    for (const oldReturnsFirst of [true, false]) {
+      await t.test(outcome + (oldReturnsFirst ? ', old probe first' : ', new probe first'), async () => {
+        const late = held<ChromeTranslator>();
+        const staleAvailability = held<'downloading'>();
+        const freshAvailability = held<'available'>();
+        let probes = 0;
+        let destroys = 0;
+        const offline = buildAdapter({
+          availability: () => ++probes === 1 ? staleAvailability.promise : freshAvailability.promise,
+          create: () => late.promise,
+        });
+        offline.startDownload('en');
+        offline.stop();
+        await settle();
+        assert.equal(probes, 1);
+        if (outcome === 'resolve') {
+          late.resolve({ translate: async (text) => text, destroy() {
+            destroys += 1;
+            throw new Error('Already released by Chrome');
+          } });
+        } else {
+          late.reject(new Error('Download failed after stop'));
+        }
+        await settle();
+        assert.equal(probes, 2);
+        assert.equal(destroys, outcome === 'resolve' ? 1 : 0);
+        if (oldReturnsFirst) {
+          staleAvailability.resolve('downloading');
+          await settle();
+          assert.equal(offline.getSnapshot('en')?.state, 'checking');
+        }
+        freshAvailability.resolve('available');
+        await settle();
+        assert.equal(offline.getSnapshot('en')?.state, 'available');
+        if (!oldReturnsFirst) {
+          staleAvailability.resolve('downloading');
+          await settle();
+          assert.equal(offline.getSnapshot('en')?.state, 'available');
+        }
       });
-      offline.startDownload('en');
-      offline.stop();
-      await settle();
-      assert.equal(probes, 1);
-      if (outcome === 'resolve') {
-        late.resolve({ translate: async (text) => text, destroy() {
-          destroys += 1;
-          throw new Error('Already released by Chrome');
-        } });
-      } else {
-        late.reject(new Error('Download failed after stop'));
-      }
-      await settle();
-      assert.equal(probes, 2);
-      assert.equal(destroys, outcome === 'resolve' ? 1 : 0);
-      assert.equal(offline.getSnapshot('en')?.state, 'available');
-      staleAvailability.resolve('downloading');
-      await settle();
-      assert.equal(offline.getSnapshot('en')?.state, 'available');
-    });
+    }
   }
 });
 
@@ -933,6 +1067,41 @@ test('retry uses click-time activation and picks the failed language only when t
       controller.stop();
     });
   }
+});
+
+test('the first retry after a download-stage error starts a new download in the click handler', async () => {
+  const post = loadPost();
+  let activated = false;
+  const createActivations: boolean[] = [];
+  const warnings: Record<string, unknown>[] = [];
+  const offline = buildAdapter({
+    availability: async () => createActivations.length === 0 ? 'available' : 'downloadable',
+    create: async () => {
+      createActivations.push(activated);
+      if (createActivations.length === 1) throw new DOMException('Download error', 'OperationError');
+      return { translate: async () => '点击后完成下载和翻译' };
+    },
+  }, { hasUserActivation: () => activated });
+  const freeTierTranslator = createFreeTierTranslator({
+    translateNative: async () => errResult('X_NATIVE_UNAVAILABLE', 'Missing native translation', 404),
+    offlineAdapter: offline,
+  });
+  const { controller } = makeController(post, { freeTierTranslator, warn: (_, context) => warnings.push(context) });
+  controller.start();
+  controller.handleArticleVisible(post.article);
+  await settle();
+  assert.deepEqual(createActivations, [false]);
+  assert.deepEqual(warnings, [{
+    tweetId: post.tweetId, code: 'CHROME_OFFLINE_ERROR', sourceLanguage: 'en', offlineStage: 'download',
+    httpStatus: 404, fallbackFromCode: 'X_NATIVE_UNAVAILABLE',
+  }]);
+  activated = true;
+  find(post.article, 'button[data-xat-retry]').click();
+  activated = false;
+  assert.deepEqual(createActivations, [false, true]);
+  await settle();
+  assert.equal(post.textEl.nextElementSibling?.getAttribute('data-xat-state'), 'translated');
+  controller.stop();
 });
 
 test('offline truncated cache is replaced by a newly translated full post after SPA navigation', async () => {
@@ -1025,6 +1194,73 @@ test('queued translation uses the connected remount and its current language', a
   assert.equal(requests[1].textEl, remount.textEl);
   assert.equal(requests[1].lang, 'fr');
   controller.stop();
+});
+
+test('same-source remounts preserve offline fallback, rendering and both caches', async (t) => {
+  for (const remountDuring of ['native', 'offline'] as const) {
+    await t.test(remountDuring, async () => {
+      const post = loadPost();
+      post.textEl.textContent = 'The unchanged text of a virtualized post';
+      const { cache, storage, writes } = makeCache();
+      const native = held<Result<TranslatedPost>>();
+      const chromeTranslation = held<string>();
+      const translatedTargets: HTMLElement[] = [];
+      const languages: string[] = [];
+      let nativeCalls = 0;
+      const offline = buildAdapter({
+        availability: async ({ sourceLanguage }) => { languages.push(sourceLanguage); return 'available'; },
+        create: async () => ({ translate: () => chromeTranslation.promise }),
+      });
+      const freeTierTranslator = createFreeTierTranslator({
+        translateNative: () => { nativeCalls += 1; return native.promise; },
+        offlineAdapter: {
+          ...offline,
+          translate(request, abortSignal) {
+            translatedTargets.push(request.textEl);
+            return offline.translate(request, abortSignal);
+          },
+        },
+      });
+      const { controller } = makeController(post, { freeTierTranslator, persistentCache: cache });
+      controller.start();
+      controller.handleArticleVisible(post.article);
+      await settle();
+      assert.equal(nativeCalls, 1);
+      if (remountDuring === 'offline') {
+        native.resolve(errResult('X_NATIVE_UNAVAILABLE', 'Missing native translation'));
+        await settle();
+        assert.deepEqual(translatedTargets, [post.textEl]);
+      }
+      const current = clonePost(post, post.tweetId);
+      current.textEl.setAttribute('lang', 'fr');
+      post.article.remove();
+      controller.handleArticleVisible(current.article);
+      if (remountDuring === 'native') {
+        native.resolve(errResult('X_NATIVE_UNAVAILABLE', 'Missing native translation'));
+        await settle();
+        assert.deepEqual(translatedTargets, [current.textEl]);
+      }
+      assert.deepEqual(languages, [remountDuring === 'native' ? 'fr' : 'en']);
+      chromeTranslation.resolve('重挂载后的译文');
+      await settle();
+      assert.equal(find(current.article, '[data-xat-body]').textContent, '重挂载后的译文');
+      assert.equal(post.article.querySelector('[data-xat-state="translated"]'), null);
+      const saved = storage.get(makeCacheKey(post.tweetId));
+      assert.ok(isValidCacheEntry(saved));
+      assert.equal(saved.provider, 'chrome-offline');
+      assert.equal(writes.length, 1);
+      assert.equal(controller.getState().cacheSize, 1);
+
+      await cache.delete(post.tweetId);
+      const hot = clonePost(post, post.tweetId);
+      hot.article.querySelector('[data-xat-root]')?.remove();
+      current.article.remove();
+      controller.handleArticleVisible(hot.article);
+      assert.equal(find(hot.article, '[data-xat-body]').textContent, '重挂载后的译文');
+      assert.equal(nativeCalls, 1);
+      controller.stop();
+    });
+  }
 });
 
 test('the fallback and adapter both validate source identity before reading tweet DOM', async () => {
@@ -1212,6 +1448,105 @@ test('a compatible full translation beats late truncated offline writes until ex
   assert.equal(await cache.set(folded), 'written');
   assert.equal(await cache.set(full), 'written');
   assert.equal(await cache.set({ ...folded, provider: 'x-native' }), 'written');
+});
+
+test('a preferred persistent translation upgrades a folded retry and the hot cache', async (t) => {
+  for (const scenario of [
+    { tier: 'free', outcome: 'skipped_full_priority', display: 'after first frame' },
+    { tier: 'llm', outcome: 'skipped_llm_priority', display: 'before first frame' },
+    { tier: 'free', outcome: 'skipped_full_priority', display: 'original selected' },
+  ] as const) {
+    await t.test(scenario.outcome + ', ' + scenario.display, async () => {
+      const post = loadPost('folded-show-more-button.html');
+      post.textEl.textContent = 'A compatible visible prefix of the post';
+      const fullText = post.textEl.textContent + ' with its full statement.';
+      const fullSource = buildSourceFingerprint(fullText, fullText, false);
+      const { cache } = makeCache();
+      const allowPreferredRead = held<void>();
+      const outcomes: Array<Awaited<ReturnType<typeof cache.set>>> = [];
+      let preferredReads = 0;
+      const persistentCache: typeof cache = {
+        ...cache,
+        async set(entry) {
+          const outcome = await cache.set(entry);
+          outcomes.push(outcome);
+          return outcome;
+        },
+        async get(tweetId, source) {
+          if (outcomes.length > 0) {
+            preferredReads += 1;
+            await allowPreferredRead.promise;
+          }
+          return cache.get(tweetId, source);
+        },
+      };
+      let activated = false;
+      const offline = buildAdapter({
+        availability: async () => 'downloadable',
+        create: async () => {
+          assert.equal(activated, true);
+          return { translate: async () => '截断译文' };
+        },
+      }, { hasUserActivation: () => activated });
+      const frames: Array<() => void> = [];
+      const { controller } = makeController(post, {
+        persistentCache,
+        scheduleFrame: (frame) => frames.push(frame),
+        freeTierTranslator: createFreeTierTranslator({
+          translateNative: async () => errResult('X_NATIVE_UNAVAILABLE', 'Missing native translation'),
+          offlineAdapter: offline,
+        }),
+      });
+      function flushFrames(): void {
+        for (const frame of frames.splice(0)) frame();
+      }
+      controller.start();
+      flushFrames();
+      controller.handleArticleVisible(post.article);
+      await settle();
+      flushFrames();
+      assert.ok(post.article.querySelector('[data-xat-state="failed"]'));
+      assert.equal(await cache.set({
+        tweetId: post.tweetId, ...fullSource, tier: scenario.tier,
+        provider: scenario.tier === 'llm' ? 'openai' : 'chrome-offline',
+        translated: { tweetId: post.tweetId, text: '优先全文译文', entities: { urls: [], userMentions: [], hashtags: [] } },
+      }), 'written');
+
+      activated = true;
+      find(post.article, 'button[data-xat-retry]').click();
+      activated = false;
+      await settle();
+      assert.deepEqual(outcomes, [scenario.outcome]);
+      assert.equal(preferredReads, 1);
+      if (scenario.display !== 'before first frame') {
+        flushFrames();
+        assert.equal(find(post.article, '[data-xat-body]').textContent, '截断译文');
+        if (scenario.display === 'original selected') find(post.article, '[data-xat-toggle]').click();
+      }
+
+      allowPreferredRead.resolve();
+      await settle();
+      flushFrames();
+      const body = find(post.article, '[data-xat-body]');
+      if (scenario.display === 'original selected') {
+        assert.equal(body.textContent, '截断译文');
+        assert.equal(body.style.display, 'none');
+        assert.notEqual(post.textEl.style.display, 'none');
+      } else {
+        assert.equal(body.textContent, '优先全文译文');
+        assert.equal(post.textEl.style.display, 'none');
+      }
+
+      await cache.delete(post.tweetId);
+      const remount = clonePost(post, post.tweetId);
+      remount.article.querySelector('[data-xat-root]')?.remove();
+      controller.handleArticleVisible(remount.article);
+      flushFrames();
+      assert.equal(find(remount.article, '[data-xat-body]').textContent, '优先全文译文');
+      assert.equal(preferredReads, 1);
+      controller.stop();
+    });
+  }
 });
 
 test('failed offline translation retains the native error code and prefers the offline HTTP status', async () => {

@@ -6,7 +6,7 @@ export interface FeedCandidate {
   isTruncated: boolean;
 }
 
-export const PLAIN_SOURCE_TOKEN = /https?:\/\/\S+|(?<![\p{L}\p{M}\p{N}_@＠#＃+\-])[@＠#＃][\p{L}\p{M}\p{N}_]+/giu;
+export const PLAIN_SOURCE_TOKEN = /https?:\/\/\S+|(?:(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])|(?<![\p{L}\p{M}\p{N}_@＠#＃+\-]))[@＠#＃][\p{L}\p{M}\p{N}_]+/giu;
 const HAN_REGEX = /\p{Script=Han}/gu;
 const KANA_REGEX = /[\p{Script=Hiragana}\p{Script=Katakana}]/gu;
 const HIRAGANA_REGEX = /\p{Script=Hiragana}/gu;
@@ -104,18 +104,31 @@ export function isTruncatedFoldedArticle(article: Element): boolean {
 
 export function extractAnalyzableText(textEl: Element): string {
   const parts: string[] = [];
+  let pendingSeparator = false;
+  let lastText = '';
 
   function visit(node: Node): void {
     if (node.nodeType === node.TEXT_NODE) {
-      parts.push(node.nodeValue ?? '');
+      const text = node.nodeValue ?? '';
+      if (!text) return;
+      if (pendingSeparator && !/\s$/u.test(lastText) && !/^\s/u.test(text)) parts.push(' ');
+      pendingSeparator = false;
+      parts.push(text);
+      lastText = text;
       return;
     }
     if (node.nodeType === node.ELEMENT_NODE) {
       const element = node as Element;
-      if (
-        element.localName === 'a' &&
-        /^https?:\/\//i.test(element.getAttribute('href')?.trim() ?? '')
-      ) {
+      const href = element.localName === 'a' ? element.getAttribute('href') : null;
+      if (element.localName === 'br' || element.localName === 'img' || /^https?:\/\//i.test(href?.trim() ?? '')) {
+        if (lastText.length > 0) pendingSeparator = true;
+        return;
+      }
+      if (href !== null) {
+        if (lastText.length > 0) pendingSeparator = true;
+        const partCount = parts.length;
+        for (const child of node.childNodes) visit(child);
+        if (parts.length > partCount) pendingSeparator = true;
         return;
       }
     }

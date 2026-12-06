@@ -1,5 +1,7 @@
 import type { TranslatedPost } from '../shared/errors.ts';
 
+const PARAGRAPH_BREAK = /(\n(?:[^\S\n]*\n)+)/g;
+
 export interface SanitizedHref {
   href: string;
   external: boolean;
@@ -279,7 +281,7 @@ function readOriginalStructure(originalTextEl: HTMLElement): {
   const lengths: number[] = [];
   let offset = 0;
   let emojiIndex = 0;
-  for (const [index, part] of text.split(/(\n{2,})/).entries()) {
+  for (const [index, part] of text.split(PARAGRAPH_BREAK).entries()) {
     if (index % 2 === 0 && part.trim()) {
       while (emojiIndex < emojis.length && emojis[emojiIndex].offset < offset + part.length) {
         emojis[emojiIndex].emoji.paragraphIndex = lengths.length;
@@ -510,7 +512,7 @@ function restoreInlineEmojis(
 }
 
 function paragraphCount(text: string): number {
-  return text.split(/\n{2,}/).filter((part) => part.trim()).length;
+  return text.split(PARAGRAPH_BREAK).filter((part) => part.trim()).length;
 }
 
 function restoreLayout(tokens: InlineToken[], layout: OriginalLayout): void {
@@ -596,7 +598,7 @@ function restoreLayout(tokens: InlineToken[], layout: OriginalLayout): void {
   }
 
   const positions = new Set<number>();
-  const existing = Array.from(text.matchAll(/\n{2,}/g))
+  const existing = Array.from(text.matchAll(PARAGRAPH_BREAK))
     .filter((match) => text.slice(0, match.index).trim() && text.slice(match.index + match[0].length).trim())
     .map((match) => match.index);
   const codePointOffsets = new Map<number, number>();

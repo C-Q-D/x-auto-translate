@@ -41,8 +41,13 @@ export interface SettingsPanelDeps {
   scheduleFrame?: (callback: () => void) => void;
 }
 
+export interface RefreshSettingsPanelOptions {
+  preserveDraft?: boolean;
+  preserveOfflineError?: boolean;
+}
+
 export interface SettingsPanelHandle {
-  refresh(): Promise<void>;
+  refresh(options?: RefreshSettingsPanelOptions): Promise<void>;
   dispose(): void;
 }
 
@@ -673,6 +678,8 @@ export async function bindSettingsPanel(
 
   let availabilitySeq = 0;
   let startDownloadEmittedLang: string | null = null;
+  let preservedErrorSnapshot: OfflinePackSnapshot | null = null;
+  let preservingErrorSeq: number | null = null;
 
   const suppressSwitchTransitionOnce = (): void => {
     if (!switchTrack) return;
@@ -730,17 +737,35 @@ export async function bindSettingsPanel(
     offlineProgressText.textContent = '';
   };
 
-  const syncOfflinePack = (lang: string): Promise<void> => {
+  const syncOfflinePack = (lang: string, preserveOfflineError = false): Promise<void> => {
     availabilitySeq += 1;
     const seq = availabilitySeq;
+    const normalizedLang = lang.toLowerCase();
 
     if (!offlinePacks) {
+      preservedErrorSnapshot = null;
+      preservingErrorSeq = null;
       renderOfflineSnapshot({ sourceLanguage: lang, state: 'unsupported', progress: null });
       return Promise.resolve();
     }
 
     const cachedSnapshot = offlinePacks.getSnapshot(lang);
-    if (cachedSnapshot) {
+    const trackedError =
+      preserveOfflineError &&
+      preservedErrorSnapshot &&
+      preservedErrorSnapshot.sourceLanguage.toLowerCase() === normalizedLang &&
+      (!cachedSnapshot || cachedSnapshot.state === 'error' || cachedSnapshot.state === 'downloadable')
+        ? preservedErrorSnapshot
+        : null;
+    const errorToPreserve =
+      preserveOfflineError && cachedSnapshot?.state === 'error' ? cachedSnapshot : trackedError;
+
+    preservedErrorSnapshot = errorToPreserve;
+    preservingErrorSeq = errorToPreserve ? seq : null;
+
+    if (errorToPreserve) {
+      renderOfflineSnapshot(errorToPreserve);
+    } else if (cachedSnapshot) {
       renderOfflineSnapshot(cachedSnapshot);
     } else {
       renderOfflineSnapshot({ sourceLanguage: lang, state: 'checking', progress: null });
@@ -750,21 +775,35 @@ export async function bindSettingsPanel(
     try {
       request = Promise.resolve(offlinePacks.getAvailability(lang));
     } catch {
+      preservedErrorSnapshot = null;
+      preservingErrorSeq = null;
       renderOfflineSnapshot({ sourceLanguage: lang, state: 'error', progress: null });
       return Promise.resolve();
     }
 
     return request.then(
       (next) => {
-        if (disposed || seq !== availabilitySeq || getSelectValue(offlineSelect).toLowerCase() !== lang.toLowerCase()) {
+        if (preservingErrorSeq === seq) {
+          preservingErrorSeq = null;
+        }
+        if (disposed || seq !== availabilitySeq || getSelectValue(offlineSelect).toLowerCase() !== normalizedLang) {
           return;
         }
+        if (preserveOfflineError && errorToPreserve && next.state === 'downloadable') {
+          renderOfflineSnapshot(errorToPreserve);
+          return;
+        }
+        preservedErrorSnapshot = next.state === 'error' ? next : null;
         renderOfflineSnapshot(next);
       },
       () => {
-        if (disposed || seq !== availabilitySeq || getSelectValue(offlineSelect).toLowerCase() !== lang.toLowerCase()) {
+        if (preservingErrorSeq === seq) {
+          preservingErrorSeq = null;
+        }
+        if (disposed || seq !== availabilitySeq || getSelectValue(offlineSelect).toLowerCase() !== normalizedLang) {
           return;
         }
+        preservedErrorSnapshot = null;
         renderOfflineSnapshot({ sourceLanguage: lang, state: 'error', progress: null });
       },
     );
@@ -777,6 +816,17 @@ export async function bindSettingsPanel(
         if (snapshot.sourceLanguage.toLowerCase() !== selectedLang.toLowerCase()) {
           return;
         }
+        if (
+          preservingErrorSeq === availabilitySeq &&
+          preservedErrorSnapshot &&
+          preservedErrorSnapshot.sourceLanguage.toLowerCase() === selectedLang.toLowerCase() &&
+          snapshot.state === 'downloadable'
+        ) {
+          renderOfflineSnapshot(preservedErrorSnapshot);
+          return;
+        }
+        preservingErrorSeq = null;
+        preservedErrorSnapshot = snapshot.state === 'error' ? snapshot : null;
         availabilitySeq += 1;
         startDownloadEmittedLang = selectedLang.toLowerCase();
         renderOfflineSnapshot(snapshot);
@@ -785,6 +835,8 @@ export async function bindSettingsPanel(
 
   const handleOfflineSelectChange = (): void => {
     if (disposed) return;
+    preservedErrorSnapshot = null;
+    preservingErrorSeq = null;
     void syncOfflinePack(getSelectValue(offlineSelect));
   };
 
@@ -793,6 +845,8 @@ export async function bindSettingsPanel(
       return;
     }
     const selectedLang = getSelectValue(offlineSelect);
+    preservedErrorSnapshot = null;
+    preservingErrorSeq = null;
     availabilitySeq += 1;
     startDownloadEmittedLang = null;
     try {
@@ -1010,7 +1064,7 @@ export async function bindSettingsPanel(
     }
   };
 
-  const loadSettings = async (isInitial: boolean): Promise<void> => {
+  const loadSettings = async (isInitial: boolean, preserveDraft = false): Promise<void> => {
     loadSeq += 1;
     const seq = loadSeq;
     const startToggleSeq = toggleWriteSeq;
@@ -1057,21 +1111,43 @@ export async function bindSettingsPanel(
         storageBatchUpdateSeq === startStorageBatchSeq &&
         (isInitial || (pendingWriteCount === 0 && saveSeq === startSaveSeq))
       ) {
-        activeErrorKind = null;
-        saveErrorActive = false;
-        if (batchResult.ok) {
-          loadedBatchSizeKnown = true;
-          lastValidBatchSize = batchResult.value;
-          batchInput.value = String(lastValidBatchSize);
-          setBatchFeedback(batchInput, batchFeedback, false, formatCurrentBatchText(lastValidBatchSize));
+        if (preserveDraft && (activeErrorKind !== null || saveErrorActive)) {
+          if (batchResult.ok) {
+            loadedBatchSizeKnown = true;
+            lastValidBatchSize = batchResult.value;
+            if (activeErrorKind !== null) {
+              setBatchFeedback(
+                batchInput,
+                batchFeedback,
+                true,
+                formatBatchErrorText(activeErrorKind, lastValidBatchSize),
+              );
+            } else {
+              setBatchFeedback(
+                batchInput,
+                batchFeedback,
+                true,
+                formatBatchSaveFailureText(lastValidBatchSize),
+              );
+            }
+          }
         } else {
-          loadedBatchSizeKnown = false;
-          lastValidBatchSize = batchResult.fallback;
-          batchInput.value = '';
-          batchInput.setAttribute('aria-invalid', 'false');
-          batchInput.classList.remove('is-invalid');
-          batchFeedback.classList.add('is-error');
-          batchFeedback.textContent = '读取当前配置失败，可输入新正整数保存';
+          activeErrorKind = null;
+          saveErrorActive = false;
+          if (batchResult.ok) {
+            loadedBatchSizeKnown = true;
+            lastValidBatchSize = batchResult.value;
+            batchInput.value = String(lastValidBatchSize);
+            setBatchFeedback(batchInput, batchFeedback, false, formatCurrentBatchText(lastValidBatchSize));
+          } else {
+            loadedBatchSizeKnown = false;
+            lastValidBatchSize = batchResult.fallback;
+            batchInput.value = '';
+            batchInput.setAttribute('aria-invalid', 'false');
+            batchInput.classList.remove('is-invalid');
+            batchFeedback.classList.add('is-error');
+            batchFeedback.textContent = '读取当前配置失败，可输入新正整数保存';
+          }
         }
       }
     } finally {
@@ -1095,10 +1171,13 @@ export async function bindSettingsPanel(
   await loadSettings(true);
 
   return {
-    async refresh(): Promise<void> {
+    async refresh(options?: RefreshSettingsPanelOptions): Promise<void> {
       if (disposed) return;
-      const offlineSync = syncOfflinePack(getSelectValue(offlineSelect));
-      await loadSettings(false);
+      const offlineSync = syncOfflinePack(
+        getSelectValue(offlineSelect),
+        options?.preserveOfflineError === true,
+      );
+      await loadSettings(false, options?.preserveDraft === true);
       await offlineSync;
     },
     dispose(): void {

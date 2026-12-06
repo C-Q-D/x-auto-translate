@@ -32,7 +32,7 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
   const onFocus = (): void => {
     if (cleanedUp) return;
     if (handle) {
-      void handle.refresh();
+      void handle.refresh({ preserveDraft: true, preserveOfflineError: true });
     } else {
       pendingFocusRefresh = true;
     }
@@ -68,7 +68,7 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
       handle.dispose();
     } else if (pendingFocusRefresh) {
       pendingFocusRefresh = false;
-      void handle.refresh();
+      void handle.refresh({ preserveDraft: true, preserveOfflineError: true });
     }
   } catch (error) {
     if (typeof win?.removeEventListener === 'function') {

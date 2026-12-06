@@ -1007,3 +1007,246 @@ test('bindSettingsPanel repairs drifted offline language options against PRESET_
   assert.equal(getSelectValue(secondSelect), 'en');
   secondHandle.dispose();
 });
+
+test('stale loadSettings and refresh reads do not overwrite newer storage.onChanged values (G11)', async () => {
+  const { doc } = createFakeDoc(popupHtml);
+  const storageListeners = new Set<PanelStorageChangeListener>();
+  const enabledGates: Array<ReturnType<typeof deferred<{ ok: true; enabled: boolean }>>> = [];
+  const batchGates: Array<ReturnType<typeof deferred<{ ok: true; batchSize: number }>>> = [];
+
+  const bindPromise = bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    addStorageChangeListener: (listener) => {
+      storageListeners.add(listener);
+    },
+    removeStorageChangeListener: (listener) => {
+      storageListeners.delete(listener);
+    },
+    sendMessage(message) {
+      if (message.type === 'GET_ENABLED') {
+        const gate = deferred<{ ok: true; enabled: boolean }>();
+        enabledGates.push(gate);
+        return gate.promise;
+      }
+      if (message.type === 'GET_BATCH_SIZE') {
+        const gate = deferred<{ ok: true; batchSize: number }>();
+        batchGates.push(gate);
+        return gate.promise;
+      }
+      return Promise.resolve({ ok: true, enabled: true });
+    },
+  });
+
+  assert.equal(storageListeners.size, 1);
+  assert.equal(enabledGates.length, 1);
+  assert.equal(batchGates.length, 1);
+
+  const emitStorage = (changes: Record<string, { newValue?: unknown }>) => {
+    for (const listener of storageListeners) {
+      listener(changes, 'local');
+    }
+  };
+
+  // Emit newer storage.onChanged while initial reads are still pending.
+  emitStorage({
+    [STORAGE_KEYS.ENABLED]: { newValue: false },
+    [STORAGE_KEYS.BATCH_SIZE]: { newValue: 48 },
+  });
+
+  // Late initial reads settle with stale values and must NOT overwrite UI.
+  enabledGates[0].resolve({ ok: true, enabled: true });
+  batchGates[0].resolve({ ok: true, batchSize: 12 });
+  const handle = await bindPromise;
+
+  const toggle = findEl<HTMLInputElement>(doc, '#master-toggle');
+  const status = findEl(doc, '#status-text');
+  const batchInput = findEl<HTMLInputElement>(doc, '#batch-size-input');
+  const batchFeedback = findEl(doc, '#batch-size-feedback');
+  assert.equal(toggle.checked, false);
+  assert.equal(status.textContent, '已暂停（页面已还原原文）');
+  assert.equal(batchInput.value, '48');
+  assert.equal(batchFeedback.textContent, '当前生效：每批最多 48 条（对后续新批次生效）');
+
+  // Same race during refresh(): storage.onChanged arrives before delayed refresh reads settle.
+  const refreshPromise = handle.refresh();
+  assert.equal(enabledGates.length, 2);
+  assert.equal(batchGates.length, 2);
+
+  emitStorage({
+    [STORAGE_KEYS.ENABLED]: { newValue: true },
+    [STORAGE_KEYS.BATCH_SIZE]: { newValue: 64 },
+  });
+
+  enabledGates[1].resolve({ ok: true, enabled: false });
+  batchGates[1].resolve({ ok: true, batchSize: 20 });
+  await refreshPromise;
+
+  assert.equal(toggle.checked, true);
+  assert.equal(status.textContent, '已开启（自动翻译外语推文）');
+  assert.equal(batchInput.value, '64');
+  assert.equal(batchFeedback.textContent, '当前生效：每批最多 64 条（对后续新批次生效）');
+
+  handle.dispose();
+});
+
+test('standalone initPopup preserves offline download error on focus while availability stays downloadable (G10-1)', async () => {
+  const { doc, DomEvent } = createFakeDoc(popupHtml);
+  const winTarget = new EventTarget();
+  const { area } = createMemoryStorage({ [STORAGE_KEYS.ENABLED]: true, [STORAGE_KEYS.BATCH_SIZE]: 20 });
+  let nextAvailability: OfflinePackSnapshot = { sourceLanguage: 'en', state: 'downloadable', progress: null };
+  let publishDuringAvailability = false;
+
+  const mock = createMockOfflineController({
+    async getAvailability(sourceLanguage) {
+      const result: OfflinePackSnapshot = { ...nextAvailability, sourceLanguage };
+      if (publishDuringAvailability) {
+        mock.emit(result);
+      }
+      return result;
+    },
+  });
+
+  await initPopup({
+    doc,
+    win: winTarget as unknown as Window,
+    offlinePacks: mock.controller,
+    sendMessage: (message) => handleMessage(message, area),
+  });
+  await settle();
+
+  const badge = findEl(doc, '#offline-pack-status');
+  const btn = findEl<HTMLButtonElement>(doc, '#offline-download-btn');
+  const feedback = findEl(doc, '#offline-pack-feedback');
+
+  btn.dispatchEvent(new DomEvent('click', { bubbles: true }));
+  mock.emit({ sourceLanguage: 'en', state: 'error', progress: null });
+  assert.equal(badge.textContent, '下载失败');
+  assert.equal(badge.getAttribute('data-state'), 'error');
+  assert.equal(btn.textContent, '重试下载');
+  assert.equal(btn.disabled, false);
+  assert.equal(feedback.textContent, '下载失败，请点击重试下载');
+  assert.equal(feedback.classList.contains('is-error'), true);
+
+  // Focus refresh returning 'downloadable' must keep error state and retry button.
+  winTarget.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(badge.textContent, '下载失败');
+  assert.equal(badge.getAttribute('data-state'), 'error');
+  assert.equal(btn.textContent, '重试下载');
+  assert.equal(btn.disabled, false);
+  assert.equal(feedback.textContent, '下载失败，请点击重试下载');
+  assert.equal(feedback.classList.contains('is-error'), true);
+
+  // Even when a controller publishes 'downloadable' mid-availability check, repeat focus stays in error state.
+  publishDuringAvailability = true;
+  winTarget.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(badge.textContent, '下载失败');
+  assert.equal(btn.textContent, '重试下载');
+
+  // Once availability advances to 'available', focus refresh transitions to ready.
+  publishDuringAvailability = false;
+  nextAvailability = { sourceLanguage: 'en', state: 'available', progress: 100 };
+  winTarget.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(badge.textContent, '已就绪');
+  assert.equal(badge.getAttribute('data-state'), 'available');
+  assert.equal(btn.textContent, '已就绪');
+  assert.equal(btn.disabled, true);
+  assert.equal(feedback.textContent, '该语种离线语言包已就绪');
+  assert.equal(feedback.classList.contains('is-error'), false);
+
+  winTarget.dispatchEvent(new Event('pagehide'));
+});
+
+test('standalone initPopup preserves invalid batch draft and save failure on focus while refreshing saved value (G10-2/G10-3)', async () => {
+  const { doc, DomEvent } = createFakeDoc(popupHtml);
+  const winTarget = new EventTarget();
+  const { area } = createMemoryStorage({ [STORAGE_KEYS.ENABLED]: true, [STORAGE_KEYS.BATCH_SIZE]: 20 });
+  let failBatchRead = false;
+  let failBatchWrite = false;
+
+  await initPopup({
+    doc,
+    win: winTarget as unknown as Window,
+    offlinePacks: createMockOfflineController().controller,
+    readBatchSizeFn: async () => {
+      if (failBatchRead) throw new Error('READ_DOWN');
+      const stored = await area.get(STORAGE_KEYS.BATCH_SIZE);
+      return Number(stored[STORAGE_KEYS.BATCH_SIZE] ?? 20);
+    },
+    sendMessage(message) {
+      if (message.type === 'GET_BATCH_SIZE' && failBatchRead) {
+        return Promise.resolve({ ok: false, error: 'READ_DOWN' });
+      }
+      if (message.type === 'SET_BATCH_SIZE' && failBatchWrite) {
+        return Promise.resolve({ ok: false, error: 'WRITE_DOWN' });
+      }
+      return handleMessage(message, area);
+    },
+  });
+  await settle();
+
+  const batchInput = findEl<HTMLInputElement>(doc, '#batch-size-input');
+  const batchFeedback = findEl(doc, '#batch-size-feedback');
+
+  // Invalid draft '30.0' survives focus and updates the referenced saved value from 20 -> 42.
+  batchInput.value = '30.0';
+  batchInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  assert.equal(batchInput.getAttribute('aria-invalid'), 'true');
+  assert.match(String(batchFeedback.textContent), /当前仍沿用 20 条/);
+
+  await area.set({ [STORAGE_KEYS.BATCH_SIZE]: 42 });
+  winTarget.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(batchInput.value, '30.0');
+  assert.equal(batchInput.getAttribute('aria-invalid'), 'true');
+  assert.equal(batchInput.classList.contains('is-invalid'), true);
+  assert.equal(batchFeedback.classList.contains('is-error'), true);
+  assert.match(String(batchFeedback.textContent), /当前仍沿用 42 条/);
+
+  // Failed read on focus must NOT clear invalid draft '0' or wipe its error message.
+  batchInput.value = '0';
+  batchInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  const errBeforeReadFailure = batchFeedback.textContent;
+  failBatchRead = true;
+  winTarget.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(batchInput.value, '0');
+  assert.equal(batchInput.getAttribute('aria-invalid'), 'true');
+  assert.equal(batchFeedback.textContent, errBeforeReadFailure);
+
+  // Save failure draft '88' survives focus and updates referenced saved value from 42 -> 55.
+  failBatchRead = false;
+  failBatchWrite = true;
+  batchInput.value = '88';
+  batchInput.dispatchEvent(new DomEvent('input', { bubbles: true }));
+  await settle();
+  assert.equal(batchFeedback.textContent, '保存失败，当前仍沿用 42 条');
+
+  await area.set({ [STORAGE_KEYS.BATCH_SIZE]: 55 });
+  winTarget.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(batchInput.value, '88');
+  assert.equal(batchInput.getAttribute('aria-invalid'), 'true');
+  assert.equal(batchFeedback.textContent, '保存失败，当前仍沿用 55 条');
+
+  winTarget.dispatchEvent(new Event('pagehide'));
+
+  // Default refresh() without preserveDraft keeps modal-reopen reset semantics.
+  const modalDom = createFakeDoc(popupHtml);
+  const modalHandle = await bindSettingsPanel(modalDom.doc, {
+    mode: 'modal',
+    offlinePacks: null,
+    sendMessage: (message) => handleMessage(message, area),
+  });
+  const modalInput = findEl<HTMLInputElement>(modalDom.doc, '#batch-size-input');
+  modalInput.value = '0';
+  modalInput.dispatchEvent(new modalDom.DomEvent('input', { bubbles: true }));
+  assert.equal(modalInput.getAttribute('aria-invalid'), 'true');
+  await modalHandle.refresh();
+  assert.equal(modalInput.value, '55');
+  assert.equal(modalInput.getAttribute('aria-invalid'), 'false');
+  modalHandle.dispose();
+});

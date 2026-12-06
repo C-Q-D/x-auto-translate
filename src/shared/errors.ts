@@ -15,6 +15,7 @@ export interface StructuredError {
   httpStatus?: number;
   sourceLanguage?: string;
   fallbackFromCode?: ErrorCode;
+  offlineStage?: 'availability' | 'download' | 'translate';
 }
 
 export interface TranslationEntityUrl {
@@ -65,6 +66,7 @@ export function errResult<T>(
   message: string,
   httpStatus?: number,
   sourceLanguage?: string,
+  offlineStage?: StructuredError['offlineStage'],
 ): Result<T> {
   return {
     ok: false,
@@ -73,6 +75,7 @@ export function errResult<T>(
       message,
       ...(httpStatus !== undefined ? { httpStatus } : {}),
       ...(sourceLanguage !== undefined ? { sourceLanguage } : {}),
+      ...(code === 'CHROME_OFFLINE_ERROR' && offlineStage !== undefined ? { offlineStage } : {}),
     },
   };
 }
