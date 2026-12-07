@@ -19,7 +19,13 @@ import type { OfflinePackController, OfflinePackSnapshot } from '../shared/offli
 import { DEFAULT_BATCH_SIZE, STORAGE_KEYS, getDefaultCacheStorageArea, parseBatchSize, readBatchSize, readEnabled } from '../shared/storage.ts';
 import { BatchScheduler } from './batch-scheduler.ts';
 import type { StandbyItem, StandbyTarget } from './batch-scheduler.ts';
-import { extractFeedCandidate, extractTweetId } from './extractor.ts';
+import {
+  extractFeedCandidate,
+  extractTweetId,
+  findInPlaceExpandButton,
+  findOuterTweetText,
+  isTruncatedFoldedArticle,
+} from './extractor.ts';
 import { extractCanonicalSourceText, extractPlainComparableText } from './format-guard.ts';
 import { createFreeTierTranslator } from './free-tier-translator.ts';
 import type { FreeTierTranslator } from './free-tier-translator.ts';
@@ -43,6 +49,7 @@ import type { RouteObserver, RouteWindowLike } from './route-observer.ts';
 import { createSettingsModal as createDefaultSettingsModal } from './settings-modal.ts';
 
 export const MAX_MEMORY_CACHE_SIZE = 500;
+export const DEFAULT_EXPAND_TIMEOUT_MS = 2_500;
 
 const ARTICLE_SELECTOR = 'article[data-testid="tweet"]';
 
@@ -116,6 +123,7 @@ export interface ContentControllerDeps {
   persistentCache?: TranslationCacheStore | null;
   now?: () => number;
   cacheTtlMs?: number;
+  expandTimeoutMs?: number;
 }
 
 export interface ContentController {
@@ -209,11 +217,26 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   let llmRequestSeq = 0;
   const createRequestId = deps.createRequestId ?? (() => `llm-${nowFn()}-${++llmRequestSeq}`);
   const cacheTtlMs = deps.cacheTtlMs ?? CACHE_TTL_MS;
+  const expandTimeoutMs =
+    deps.expandTimeoutMs !== undefined && Number.isFinite(deps.expandTimeoutMs)
+      ? Math.max(0, deps.expandTimeoutMs)
+      : DEFAULT_EXPAND_TIMEOUT_MS;
   const cacheArea = deps.persistentCache === undefined ? getDefaultCacheStorageArea() : null;
   const persistentCache = deps.persistentCache === undefined
     ? (cacheArea ? createPersistentTranslationCache({ area: cacheArea, now: nowFn, ttlMs: cacheTtlMs }) : null)
     : deps.persistentCache;
 
+  interface PendingExpand {
+    mode: 'admit' | 'cache-hit';
+    article: Element;
+    textEl: HTMLElement;
+    cancel: () => void;
+  }
+  type ExpandOutcome = 'expanded' | 'timeout' | 'recycled';
+
+  const pendingExpands = new Map<string, PendingExpand>();
+  const failedExpandTweetIds = new Set<string>();
+  let attemptedExpandArticles = new WeakMap<Element, string>();
   const memoryCache = new Map<string, TranslationCacheEntry>();
   const pendingTargets = new Map<string, Set<HTMLElement>>();
   const pendingLlmTargets = new Map<string, PendingLlmRequest>();
@@ -248,7 +271,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   function syncQueueCapacity(): void {
     if (deps.maxPendingQueue !== undefined) return;
     const batchLimit = scheduler.currentBatchLimit;
-    const pendingAndNextBatch = Math.min(Number.MAX_SAFE_INTEGER, queue.pendingCount + batchLimit);
+    const pendingAndNextBatch = Math.min(
+      Number.MAX_SAFE_INTEGER,
+      queue.pendingCount + countPendingAdmitExpands() + batchLimit,
+    );
     const nextCap = Math.max(50, configuredBatchSize, batchLimit, pendingAndNextBatch);
     setQueueCapacity(nextCap);
   }
@@ -336,6 +362,138 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (textEl.nextElementSibling?.getAttribute('data-xat-root') === tweetId) clearLoadingState(textEl);
   }
 
+  function hasAttemptedExpand(article: Element, tweetId: string): boolean {
+    return attemptedExpandArticles.get(article) === tweetId;
+  }
+
+  function hasPendingAdmitExpand(tweetId: string, textEl: HTMLElement): boolean {
+    const pending = pendingExpands.get(tweetId);
+    return pending?.mode === 'admit' && pending.textEl === textEl;
+  }
+
+  function hasLivePendingAdmitExpand(tweetId: string): boolean {
+    const pending = pendingExpands.get(tweetId);
+    return pending?.mode === 'admit' && pending.article.isConnected;
+  }
+
+  function countPendingAdmitExpands(): number {
+    let count = 0;
+    for (const pending of pendingExpands.values()) {
+      if (pending.mode === 'admit') count++;
+    }
+    return count;
+  }
+
+  function cancelPendingExpand(tweetId: string, expectedMode?: PendingExpand['mode']): void {
+    const pending = pendingExpands.get(tweetId);
+    if (pending && (expectedMode === undefined || pending.mode === expectedMode)) pending.cancel();
+  }
+
+  function restoreHiddenTextEl(textEl: HTMLElement): void {
+    mountedCacheMeta.delete(textEl);
+    textEl.style.display = textEl.getAttribute('data-xat-prev-display') ?? '';
+    textEl.removeAttribute('data-xat-hidden');
+    textEl.removeAttribute('data-xat-prev-display');
+  }
+
+  function clearArticleRoots(article: Element, tweetId: string, textEl: HTMLElement, onlyLoading: boolean): void {
+    for (const root of article.querySelectorAll('[data-xat-root]')) {
+      if (root.getAttribute('data-xat-root') === tweetId &&
+          (!onlyLoading || root.getAttribute('data-xat-state') === 'loading')) root.remove();
+    }
+    if (onlyLoading) {
+      clearTargetLoading(tweetId, textEl);
+    } else {
+      const sibling = textEl.nextElementSibling;
+      if (sibling?.getAttribute('data-xat-root') === tweetId) sibling.remove();
+    }
+  }
+
+  function isArticleExpanded(article: Element, tweetId: string): 'expanded' | 'pending' | 'recycled' {
+    if (extractTweetId(article) !== tweetId) return 'recycled';
+    if (isTruncatedFoldedArticle(article)) return 'pending';
+    const outer = findOuterTweetText(article);
+    return outer && (outer.textContent ?? '').trim().length > 0 ? 'expanded' : 'pending';
+  }
+
+  function startArticleExpand({
+    tweetId, mode, article, textEl, button, runGeneration, onDone,
+  }: {
+    tweetId: string;
+    mode: PendingExpand['mode'];
+    article: Element;
+    textEl: HTMLElement;
+    button: HTMLButtonElement;
+    runGeneration: number;
+    onDone: (outcome: ExpandOutcome) => void;
+  }): void {
+    let settled = false;
+    let observer: MutationObserver | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const entry: PendingExpand = {
+      mode, article, textEl,
+      cancel() {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (mode === 'admit') clearArticleRoots(article, tweetId, textEl, true);
+      },
+    };
+
+    function cleanup(): void {
+      observer?.disconnect();
+      if (timerId !== null) clearTimeout(timerId);
+      if (pendingExpands.get(tweetId) === entry) pendingExpands.delete(tweetId);
+    }
+
+    function finish(outcome: ExpandOutcome): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onDone(outcome);
+    }
+
+    attemptedExpandArticles.set(article, tweetId);
+    let clickFailed = false;
+    try {
+      button.click();
+    } catch {
+      clickFailed = true;
+    }
+    if (!isCurrentRun(runGeneration)) {
+      if (mode === 'admit') clearArticleRoots(article, tweetId, textEl, true);
+      return;
+    }
+    if (clickFailed) {
+      finish('timeout');
+      return;
+    }
+    const syncState = isArticleExpanded(article, tweetId);
+    if (syncState !== 'pending') {
+      finish(syncState);
+      return;
+    }
+    if (expandTimeoutMs <= 0) {
+      finish('timeout');
+      return;
+    }
+
+    pendingExpands.set(tweetId, entry);
+    if (mode === 'admit') syncQueueCapacity();
+    observer = createMutationObserver(() => {
+      if (settled) return;
+      if (!isCurrentRun(runGeneration) || !article.isConnected) {
+        entry.cancel();
+        return;
+      }
+      const state = isArticleExpanded(article, tweetId);
+      if (state !== 'pending') finish(state);
+    });
+    observer.observe(article, { childList: true, subtree: true, characterData: true });
+    timerId = setTimeout(() => finish('timeout'), expandTimeoutMs);
+    if (typeof timerId === 'object' && typeof timerId.unref === 'function') timerId.unref();
+  }
+
   function matchesTweetSource(tweetId: string, targetEl: HTMLElement, expectedSource: SourceFingerprint): boolean {
     if (!targetEl.isConnected) return false;
     const article = targetEl.closest(ARTICLE_SELECTOR);
@@ -372,8 +530,55 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       scheduled.delete(textEl);
       if (isCurrentRun(runGeneration) && textEl.isConnected && textEl.parentElement && textEl.nextElementSibling === existingSibling) {
         mountCacheEntry(textEl, cached);
+        maybeExpandCacheHit(textEl, cached, runGeneration);
       }
     });
+  }
+
+  function maybeExpandCacheHit(textEl: HTMLElement, cached: TranslationCacheEntry, runGeneration: number): void {
+    const { tweetId } = cached;
+    const article = textEl.closest(ARTICLE_SELECTOR);
+    if (!article?.isConnected || pendingLlmTargets.has(tweetId) || pendingTargets.has(tweetId) ||
+        failedExpandTweetIds.has(tweetId) || hasAttemptedExpand(article, tweetId)) return;
+
+    const pending = pendingExpands.get(tweetId);
+    if (pending?.mode === 'admit' || pending?.article.isConnected) return;
+    cancelPendingExpand(tweetId, 'cache-hit');
+    const button = findInPlaceExpandButton(article);
+    if (!button) return;
+
+    startArticleExpand({ tweetId, mode: 'cache-hit', article, textEl, button, runGeneration, onDone: finishCacheHitExpand });
+
+    function finishCacheHitExpand(outcome: ExpandOutcome): void {
+      if (outcome === 'timeout') {
+        failedExpandTweetIds.add(tweetId);
+        return;
+      }
+      if (!isCurrentRun(runGeneration) || !article?.isConnected ||
+          pendingLlmTargets.has(tweetId) || pendingTargets.has(tweetId)) return;
+
+      const nextCandidate = outcome === 'recycled' ? null : extractFeedCandidate(article);
+      if (outcome === 'recycled' || nextCandidate?.tweetId !== tweetId) {
+        clearArticleRoots(article, tweetId, textEl, false);
+        restoreHiddenTextEl(textEl);
+        if (outcome === 'recycled' || nextCandidate) handleArticleVisible(article);
+        return;
+      }
+
+      const nextSource = fingerprintSource(nextCandidate.textEl, nextCandidate.isTruncated);
+      const latestCached = readMemoryCache(tweetId, nextSource) ??
+        (canUseCachedEntry(cached, nextSource) ? cached : null);
+      if (nextCandidate.textEl === textEl) {
+        if (!latestCached) handleArticleVisible(article);
+        else if (textEl.style.display === 'none') mountCacheEntry(textEl, latestCached);
+        return;
+      }
+
+      clearArticleRoots(article, tweetId, textEl, false);
+      mountedCacheMeta.delete(textEl);
+      if (latestCached) mountCacheEntry(nextCandidate.textEl, latestCached);
+      else handleArticleVisible(article);
+    }
   }
 
   function retryTweet(tweetId: string, textEl: HTMLElement, failedError: StructuredError, failedSourceHash: string): void {
@@ -385,7 +590,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const article = textEl.closest(ARTICLE_SELECTOR);
     const candidate = article && extractFeedCandidate(article);
     if (candidate?.tweetId !== tweetId || candidate.textEl !== textEl) return;
-    if (pendingLlmTargets.has(tweetId)) return;
+    if (pendingLlmTargets.has(tweetId) || hasLivePendingAdmitExpand(tweetId)) return;
+    cancelPendingExpand(tweetId, 'cache-hit');
     clearLlmInlineStatus(textEl, tweetId);
     const source = fingerprintSource(textEl, candidate.isTruncated);
     const cached = readMemoryCache(tweetId, source);
@@ -437,7 +643,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   function retranslateWithLlm(tweetId: string, textEl: HTMLElement, originError?: PendingLlmRequest['originError']): void {
     routeObserver?.checkNow();
     if (!isEnabled || isSkippedPage() || !textEl.isConnected || !textEl.parentElement) return;
-    if (pendingLlmTargets.has(tweetId) || pendingTargets.has(tweetId)) return;
+    if (pendingLlmTargets.has(tweetId) || pendingTargets.has(tweetId) || hasLivePendingAdmitExpand(tweetId)) return;
 
     const sibling = textEl.nextElementSibling;
     if (sibling?.getAttribute('data-xat-root') !== tweetId) return;
@@ -451,6 +657,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const encoded = encodePostForOpenAI(tweetId, textEl);
     const originEntry = state === 'translated' ? mountedCacheMeta.get(textEl) : undefined;
     if (!encoded.encodedText.trim()) return;
+    cancelPendingExpand(tweetId, 'cache-hit');
     const pending: PendingLlmRequest = {
       requestId: createRequestId(), tweetId, source, encoded,
       originState: state, originEntry, originError,
@@ -535,6 +742,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   }
 
   function enqueueTranslation(tweetId: string, textEl: HTMLElement, source: SourceFingerprint): void {
+    cancelPendingExpand(tweetId, 'cache-hit');
     if (!textEl.isConnected || !textEl.parentElement) return;
     const existingTargets = pendingTargets.get(tweetId);
     if (existingTargets) {
@@ -664,6 +872,11 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
   function admitOrPark(tweetId: string, { article, textEl, source }: StandbyTarget, fromStandby = false): void {
     if (!article.isConnected || !textEl.isConnected || !textEl.parentElement) return;
+    if (hasLivePendingAdmitExpand(tweetId)) {
+      scheduler.syncMemberArticle(tweetId, article);
+      return;
+    }
+    cancelPendingExpand(tweetId, 'admit');
     if (pendingTargets.has(tweetId)) {
       scheduler.syncMemberArticle(tweetId, article);
       enqueueTranslation(tweetId, textEl, source);
@@ -671,7 +884,56 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
     const admission = scheduler.registerMiss(tweetId, article, textEl, source, standbyRefreshPending && !fromStandby);
     if (admission.openedNewBatch) syncQueueCapacity();
-    if (admission.action === 'admit') enqueueTranslation(tweetId, textEl, source);
+    if (admission.action === 'admit') admitForTranslation(tweetId, article, textEl, source);
+  }
+
+  function admitForTranslation(tweetId: string, article: Element, textEl: HTMLElement, source: SourceFingerprint): void {
+    cancelPendingExpand(tweetId, 'cache-hit');
+    const button = source.sourceTruncated && !failedExpandTweetIds.has(tweetId) && !hasAttemptedExpand(article, tweetId)
+      ? findInPlaceExpandButton(article)
+      : null;
+    if (!button) {
+      enqueueTranslation(tweetId, textEl, source);
+      return;
+    }
+
+    const runGeneration = queue.currentGeneration;
+    mountLoadingState(textEl, tweetId);
+    startArticleExpand({ tweetId, mode: 'admit', article, textEl, button, runGeneration, onDone: finishAdmitExpand });
+
+    function finishAdmitExpand(outcome: ExpandOutcome): void {
+      if (!isCurrentRun(runGeneration) || !article.isConnected) {
+        clearArticleRoots(article, tweetId, textEl, true);
+        return;
+      }
+      const nextCandidate = outcome === 'recycled' ? null : extractFeedCandidate(article);
+      if (outcome === 'recycled' || nextCandidate?.tweetId !== tweetId) {
+        clearArticleRoots(article, tweetId, textEl, true);
+        if (outcome === 'recycled' || nextCandidate) handleArticleVisible(article);
+        return;
+      }
+
+      const { textEl: nextTextEl, isTruncated } = nextCandidate;
+      if (nextTextEl !== textEl) clearArticleRoots(article, tweetId, textEl, true);
+      const nextSource = fingerprintSource(nextTextEl, isTruncated);
+      if (outcome !== 'expanded' || isTruncated) {
+        failedExpandTweetIds.add(tweetId);
+        enqueueTranslation(tweetId, nextTextEl, nextSource);
+        return;
+      }
+
+      if (pendingMountFrames.has(nextTextEl) || hasSettledRoot(tweetId, nextTextEl)) return;
+      const cached = readMemoryCache(tweetId, nextSource);
+      if (cached) {
+        clearArticleRoots(article, tweetId, nextTextEl, true);
+        mountCacheHit(tweetId, article, nextTextEl, cached);
+        return;
+      }
+      if (deps.maxPendingQueue === undefined && queue.pendingCount >= queue.currentMaxPending) {
+        setQueueCapacity(queue.pendingCount + 1);
+      }
+      enqueueTranslation(tweetId, nextTextEl, nextSource);
+    }
   }
 
   function getCacheLookup(tweetId: string): CacheLookup | undefined {
@@ -725,6 +987,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     pendingCacheLookups.delete(tweetId);
 
     for (const textEl of targets) {
+      if (!isCurrentRun(generation)) return;
       const target = getLiveLookupTarget(tweetId, textEl);
       if (!target) continue;
       const { article, source: currentSource } = target;
@@ -781,9 +1044,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (!candidate) return;
 
     const { tweetId, textEl, isTruncated } = candidate;
+    const runGeneration = queue.currentGeneration;
     scheduler.syncMemberArticle(tweetId, article);
     const hasPendingLlm = pendingLlmTargets.has(tweetId);
-    let keepCurrentState = pendingMountFrames.has(textEl);
+    let keepCurrentState = pendingMountFrames.has(textEl) || hasPendingAdmitExpand(tweetId, textEl);
     if (keepCurrentState && !hasPendingLlm) return;
     const sibling = textEl.nextElementSibling;
     const targets = pendingTargets.get(tweetId);
@@ -797,7 +1061,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       if (state === 'translated') {
         mounted = mountedCacheMeta.get(textEl);
         keepCurrentState ||= !mounted;
-      } else if (state === 'loading' && !targets) {
+      } else if (state === 'loading' && !targets && !hasPendingAdmitExpand(tweetId, textEl)) {
         // A cloned article can carry the loading marker without being a request target.
         clearLoadingState(textEl);
       } else {
@@ -819,10 +1083,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (keepCurrentState) return;
     if (mounted) {
       if (canUseCachedEntry(mounted, source)) return;
-      mountedCacheMeta.delete(textEl);
-      textEl.style.display = textEl.getAttribute('data-xat-prev-display') ?? '';
-      textEl.removeAttribute('data-xat-hidden');
-      textEl.removeAttribute('data-xat-prev-display');
+      cancelPendingExpand(tweetId, 'cache-hit');
+      restoreHiddenTextEl(textEl);
       sibling?.remove();
     }
     const cached = readMemoryCache(tweetId, source);
@@ -830,9 +1092,9 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       mountCacheHit(tweetId, article, textEl, cached);
       return;
     }
-    if (!persistentCache || targets) {
+    if (!persistentCache || targets || hasLivePendingAdmitExpand(tweetId)) {
       admitOrPark(tweetId, { article, textEl, source });
-      checkBatchUnlock();
+      if (isCurrentRun(runGeneration)) checkBatchUnlock();
       return;
     }
 
@@ -903,20 +1165,21 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     scanCommitTail = tail;
   }
 
-  function prepareStandbyLookup(item: StandbyItem, cache: TranslationCacheStore | null): CacheLookup | undefined {
+  function prepareStandbyLookup(item: StandbyItem, cache: TranslationCacheStore | null, generation: number): CacheLookup | undefined {
     const { tweetId, targets } = item;
     let lookup: CacheLookup | undefined;
     for (const { textEl } of targets) {
+      if (!isCurrentRun(generation)) return;
       const target = getLiveLookupTarget(tweetId, textEl);
       if (!target) continue;
       const { article, source } = target;
       if (attachPendingLlmTarget(tweetId, article, textEl, source)) continue;
-      if (pendingMountFrames.has(textEl) || hasSettledRoot(tweetId, textEl)) continue;
+      if (pendingMountFrames.has(textEl) || hasSettledRoot(tweetId, textEl) || hasPendingAdmitExpand(tweetId, textEl)) continue;
       const cached = readMemoryCache(tweetId, source);
       if (cached) {
         mountCacheHit(tweetId, article, textEl, cached);
       } else if (!pendingTargets.get(tweetId)?.has(textEl)) {
-        if (!cache || pendingTargets.has(tweetId)) admitOrPark(tweetId, target, true);
+        if (!cache || pendingTargets.has(tweetId) || hasLivePendingAdmitExpand(tweetId)) admitOrPark(tweetId, target, true);
         else if (lookup) lookup.targets.add(textEl);
         else lookup = { tweetId, source, targets: new Set([textEl]), fromScan: true };
       }
@@ -938,10 +1201,13 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         if (items.length === 0) break;
         const lookups: CacheLookup[] = [];
         for (const item of items) {
-          const lookup = prepareStandbyLookup(item, cache);
+          if (!isCurrentRun(generation)) break;
+          const lookup = prepareStandbyLookup(item, cache, generation);
           if (lookup) lookups.push(lookup);
         }
-        if (cache && lookups.length > 0) await readAndCommitLookups(cache, lookups, generation, true);
+        if (cache && lookups.length > 0 && isCurrentRun(generation)) {
+          await readAndCommitLookups(cache, lookups, generation, true);
+        }
       }
     } finally {
       if (isCurrentRun(generation)) {
@@ -969,6 +1235,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (!isEnabled || isSkippedPage() || !intersectionObserver) {
       return;
     }
+    const scanGen = queue.currentGeneration;
     const candidates = new Map<string, StandbyTarget[]>();
     for (const article of doc.querySelectorAll(ARTICLE_SELECTOR)) {
       if (observedArticles.has(article)) continue;
@@ -979,7 +1246,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       const { tweetId, textEl, isTruncated } = candidate;
       scheduler.syncMemberArticle(tweetId, article);
       if ((!pendingLlmTargets.has(tweetId) && hasSettledRoot(tweetId, textEl)) ||
-          pendingTargets.get(tweetId)?.has(textEl) || pendingMountFrames.has(textEl)) continue;
+          pendingTargets.get(tweetId)?.has(textEl) || pendingMountFrames.has(textEl) ||
+          hasPendingAdmitExpand(tweetId, textEl)) continue;
 
       const target = { article, textEl, source: fingerprintSource(textEl, isTruncated) };
       const group = candidates.get(tweetId);
@@ -990,13 +1258,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const newLookups: CacheLookup[] = [];
     for (const [tweetId, targets] of candidates) {
       for (const target of targets) {
+        if (!isCurrentRun(scanGen)) return;
         const { article, textEl, source } = target;
         if (attachPendingLlmTarget(tweetId, article, textEl, source)) continue;
         if (hasSettledRoot(tweetId, textEl)) continue;
         const cached = readMemoryCache(tweetId, source);
         if (cached) {
           mountCacheHit(tweetId, article, textEl, cached);
-        } else if (!persistentCache || pendingTargets.has(tweetId)) {
+        } else if (!persistentCache || pendingTargets.has(tweetId) || hasLivePendingAdmitExpand(tweetId)) {
           admitOrPark(tweetId, target);
         } else {
           const existing = getCacheLookup(tweetId);
@@ -1010,10 +1279,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         }
       }
     }
+    if (!isCurrentRun(scanGen)) return;
     if (persistentCache && newLookups.length > 0) {
       const cache = persistentCache;
-      const generation = queue.currentGeneration;
-      scheduleScanCommit(() => commitScan(cache, newLookups, generation),
+      scheduleScanCommit(() => commitScan(cache, newLookups, scanGen),
         (err) => warnCacheFailure(newLookups[0].tweetId, 'get', err, newLookups.length));
     }
     checkBatchUnlock();
@@ -1053,7 +1322,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         }));
         if (scheduler.handleIntersectionChanges(changes).openedNewBatch) wakeStandby();
         for (const { target, tweetId } of changes) {
+          if (!isCurrentRun(observerGeneration)) return;
           if (tweetId === null || scheduler.isStandbyArticle(target, tweetId)) continue;
+          const pending = pendingExpands.get(tweetId);
+          if (pending?.mode === 'admit' && pending.article === target && target.isConnected) continue;
           scheduler.syncMemberArticle(tweetId, target);
           if (!pendingTargets.has(tweetId) && !getCacheLookup(tweetId)) handleArticleVisible(target);
         }
@@ -1074,6 +1346,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   function cancelPendingTranslations(): void {
     cancelPendingLlmRequests();
     queue.cancelAll();
+    for (const pending of [...pendingExpands.values()]) pending.cancel();
+    pendingExpands.clear();
     for (const [tweetId, targets] of pendingTargets) {
       for (const targetEl of targets) clearTargetLoading(tweetId, targetEl);
       targets.clear();
@@ -1104,6 +1378,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
 
     cancelPendingTranslations();
+    failedExpandTweetIds.clear();
     resetBatches();
     const willSkip = isSkippedPage(nextRouteKey);
     detachIntersectionObserver(wasSkipped && !willSkip);
@@ -1160,6 +1435,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     mutationObserver?.disconnect();
     mutationObserver = null;
     cancelPendingTranslations();
+    failedExpandTweetIds.clear();
+    attemptedExpandArticles = new WeakMap<Element, string>();
     freeTierTranslator.stop();
     resetBatches();
     mountedCacheMeta = new WeakMap<HTMLElement, TranslationCacheEntry>();

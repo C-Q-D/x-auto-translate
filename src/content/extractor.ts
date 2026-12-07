@@ -16,6 +16,7 @@ const STATUS_ID_REGEX = /\/status\/(\d+)/;
 const X_ARTICLE_SELECTOR =
   '[data-testid="twitterArticleReadView"], [data-testid="twitterArticleRichTextView"], [data-testid="longformRichTextComponent"], [data-testid="twitter-article-title"], [data-testid="article-cover-image"]';
 const EDITABLE_SELECTOR = '[contenteditable="true"]';
+const SHOW_MORE_SELECTOR = '[data-testid="tweet-text-show-more-link"]';
 
 export function isXArticleContainer(article: Element): boolean {
   if (article.closest(X_ARTICLE_SELECTOR) !== null) {
@@ -96,10 +97,30 @@ export function isInsideQuoteOrCard(article: Element, element: Element): boolean
 }
 
 export function isTruncatedFoldedArticle(article: Element): boolean {
-  for (const marker of article.querySelectorAll('[data-testid="tweet-text-show-more-link"]')) {
+  for (const marker of article.querySelectorAll(SHOW_MORE_SELECTOR)) {
     if (!isInsideQuoteOrCard(article, marker)) return true;
   }
   return false;
+}
+
+export function findInPlaceExpandButton(article: Element): HTMLButtonElement | null {
+  const navigationSelector = 'a[href], [role="link"]';
+  for (const element of article.querySelectorAll(SHOW_MORE_SELECTOR)) {
+    if (isInsideQuoteOrCard(article, element) || element.localName !== 'button') continue;
+    const button = element as HTMLButtonElement;
+    const role = button.getAttribute('role');
+    if (
+      (button.getAttribute('type') ?? '').trim().toLowerCase() !== 'button' ||
+      button.hasAttribute('href') || button.hasAttribute('data-href') || button.hasAttribute('formaction') ||
+      (role !== null && role.trim().toLowerCase() !== 'button') ||
+      hasAncestorWithin(article, button, navigationSelector) ||
+      button.querySelector(navigationSelector) !== null ||
+      button.disabled || (button.getAttribute('aria-disabled') ?? '').trim().toLowerCase() === 'true' ||
+      button.hidden || (button.getAttribute('aria-hidden') ?? '').trim().toLowerCase() === 'true'
+    ) continue;
+    return button;
+  }
+  return null;
 }
 
 export function extractAnalyzableText(textEl: Element): string {
@@ -170,16 +191,19 @@ export function extractTweetId(article: Element): string | null {
   return null;
 }
 
+export function findOuterTweetText(article: Element): HTMLElement | null {
+  for (const el of article.querySelectorAll<HTMLElement>('[data-testid="tweetText"]')) {
+    if (!isInsideQuoteOrCard(article, el) && !hasAncestorWithin(article, el, EDITABLE_SELECTOR)) return el;
+  }
+  return null;
+}
+
 export function extractFeedCandidate(article: Element): FeedCandidate | null {
   if (isInsideNonTargetRegion(article) || isXArticleContainer(article)) {
     return null;
   }
 
-  const textElements = Array.from(article.querySelectorAll<HTMLElement>('[data-testid="tweetText"]'));
-  const outerTextEl = textElements.find(
-    (el) => !isInsideQuoteOrCard(article, el) && !hasAncestorWithin(article, el, EDITABLE_SELECTOR),
-  );
-
+  const outerTextEl = findOuterTweetText(article);
   if (!outerTextEl) {
     return null;
   }

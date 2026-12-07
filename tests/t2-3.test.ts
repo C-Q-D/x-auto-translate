@@ -1164,7 +1164,7 @@ test('offline truncated cache is replaced by a newly translated full post after 
     offlineAdapter,
     translateNative: async () => errResult('X_NATIVE_UNAVAILABLE', 'Missing'),
   });
-  const { controller, navigate } = makeController(post, { freeTierTranslator, persistentCache: cache });
+  const { controller, navigate } = makeController(post, { freeTierTranslator, persistentCache: cache, expandTimeoutMs: 0 });
   controller.start();
   controller.handleArticleVisible(post.article);
   await settle();
@@ -1372,6 +1372,7 @@ test('expanding a folded post during fallback or before its frame queues the ful
         } }),
       });
       const { controller } = makeController(post, {
+        expandTimeoutMs: 0,
         freeTierTranslator: createFreeTierTranslator({
           offlineAdapter,
           translateNative: async () => errResult('X_NATIVE_UNAVAILABLE', 'Not supported'),
