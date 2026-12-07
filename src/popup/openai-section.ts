@@ -50,6 +50,7 @@ type FeedbackTone = 'neutral' | 'error' | 'success';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const TESTING_MESSAGE = '正在测试连接…';
 const TEST_SUCCESS_MESSAGE = '连接成功，配置已保存';
+const TEST_SUCCESS_KEPT_NEWER_MESSAGE = '连接成功（检测到期间有更新的配置，已保留最新配置）';
 const AUTO_SAVED_MESSAGE = '已自动保存';
 const SAVE_FAILURE_MESSAGE = '配置保存失败，请稍后重试';
 const FALLBACK_TEST_FAILURE_MESSAGE = '连接测试失败或配置保存失败，请稍后重试';
@@ -419,6 +420,10 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
   let lastValidModel = '';
   let hasCommittedBaseline = false;
   let lastDispatched: OpenAIConfig | null = null;
+  let pendingFlushAfterLoad = false;
+  let pendingFlushSilent = false;
+  let hasValidationFeedback = false;
+  let unsavedCloseFailure = false;
 
   let baseUrlSyntaxInvalid = false;
   let apiKeySyntaxInvalid = false;
@@ -473,6 +478,18 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     if (!modelDraftEdited) {
       lastValidModel = stored.model;
     }
+    if (!baseUrlDraftEdited) {
+      baseUrlInput.value = stored.baseUrl;
+      setFieldInvalid(baseUrlInput, false);
+    }
+    if (!apiKeyDraftEdited) {
+      apiKeyInput.value = stored.apiKey;
+      setFieldInvalid(apiKeyInput, false);
+    }
+    if (!modelDraftEdited) {
+      modelInput.value = stored.model;
+      setFieldInvalid(modelInput, false);
+    }
     hasCommittedBaseline = true;
   };
 
@@ -514,10 +531,22 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     baseUrlSyntaxInvalid = !baseCheck.ok;
     apiKeySyntaxInvalid = !keyCheck.ok;
 
+    if (
+      !hasCommittedBaseline &&
+      !(baseUrlDraftEdited && baseCheck.ok && apiKeyDraftEdited && keyCheck.ok && modelDraftEdited)
+    ) {
+      pendingFlushAfterLoad = true;
+      pendingFlushSilent = pendingFlushSilent || silent;
+      return Promise.resolve();
+    }
+
+    pendingFlushAfterLoad = false;
+    pendingFlushSilent = false;
+
     const payload: OpenAIConfig = {
-      baseUrl: baseCheck.ok ? baseCheck.normalized : lastValidBaseUrl,
-      apiKey: keyCheck.ok ? keyCheck.normalized : lastValidApiKey,
-      model: modelInput.value.trim(),
+      baseUrl: baseUrlDraftEdited && baseCheck.ok ? baseCheck.normalized : lastValidBaseUrl,
+      apiKey: apiKeyDraftEdited && keyCheck.ok ? keyCheck.normalized : lastValidApiKey,
+      model: modelDraftEdited ? modelInput.value.trim() : lastValidModel,
     };
 
     const hasValidEditedField =
@@ -528,6 +557,10 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     if (pendingWriteCount === 0) {
       if (hasCommittedBaseline && configsEqual(payload, getLastValidConfig())) {
         dirty = false;
+        unsavedCloseFailure = false;
+        if (baseCheck.ok) baseUrlDraftEdited = false;
+        if (keyCheck.ok) apiKeyDraftEdited = false;
+        modelDraftEdited = false;
         return Promise.resolve();
       }
       if (!hasCommittedBaseline && !hasValidEditedField) {
@@ -592,6 +625,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           lastValidApiKey = committed.apiKey;
           lastValidModel = committed.model;
           hasCommittedBaseline = true;
+          unsavedCloseFailure = false;
           if (pendingWriteCount === 0) {
             lastDispatched = null;
           }
@@ -601,7 +635,15 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
             modelDraftEdited = false;
           }
         }
-        if (!disposed && !silent && !testing && seq === saveSeq && !hasInvalidDraft()) {
+        if (
+          !disposed &&
+          !silent &&
+          !testing &&
+          seq === saveSeq &&
+          draftSeq === startDraftSeq &&
+          !hasInvalidDraft() &&
+          !hasValidationFeedback
+        ) {
           setFeedback(isConfigEmpty(committed) ? '' : AUTO_SAVED_MESSAGE, 'neutral');
         }
         return;
@@ -611,8 +653,18 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
         lastDispatched = null;
         if (draftSeq === startDraftSeq) {
           dirty = true;
+          if (silent) {
+            unsavedCloseFailure = true;
+          }
         }
-        if (!disposed && !silent && !testing && !hasInvalidDraft()) {
+        if (
+          !disposed &&
+          !silent &&
+          !testing &&
+          draftSeq === startDraftSeq &&
+          !hasInvalidDraft() &&
+          !hasValidationFeedback
+        ) {
           setFeedback(serverError ? serverError.message : SAVE_FAILURE_MESSAGE, 'error');
         }
       }
@@ -683,6 +735,25 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       'openaiTest' in response &&
       response.openaiTest?.connected === true
     ) {
+      if (response.openaiTest.configSaved === false) {
+        lastDispatched = null;
+        dirty = false;
+        pendingFlushAfterLoad = false;
+        pendingFlushSilent = false;
+        baseUrlDraftEdited = false;
+        apiKeyDraftEdited = false;
+        modelDraftEdited = false;
+        baseUrlSyntaxInvalid = false;
+        apiKeySyntaxInvalid = false;
+        if (!disposed) {
+          setFieldInvalid(baseUrlInput, false);
+          setFieldInvalid(apiKeyInput, false);
+          setFieldInvalid(modelInput, false);
+          setFeedback(TEST_SUCCESS_KEPT_NEWER_MESSAGE, 'success');
+        }
+        return;
+      }
+
       latestValidSaveSeq = Math.max(latestValidSaveSeq, testSaveSeq);
       latestCommittedSeq = Math.max(latestCommittedSeq, testSaveSeq);
       const savedBaseUrl =
@@ -698,6 +769,9 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       lastValidApiKey = validatedConfig.apiKey;
       lastValidModel = savedModel;
       hasCommittedBaseline = true;
+      unsavedCloseFailure = false;
+      pendingFlushAfterLoad = false;
+      pendingFlushSilent = false;
       lastDispatched = null;
       dirty = false;
       baseUrlDraftEdited = false;
@@ -730,6 +804,9 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
         lastValidApiKey = validatedConfig.apiKey;
         lastValidModel = validatedConfig.model;
         hasCommittedBaseline = true;
+        unsavedCloseFailure = false;
+        pendingFlushAfterLoad = false;
+        pendingFlushSilent = false;
         lastDispatched = null;
         dirty = false;
         baseUrlDraftEdited = false;
@@ -774,6 +851,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
 
     draftSeq += 1;
     dirty = true;
+    hasValidationFeedback = false;
     if (field === 'baseUrl') baseUrlDraftEdited = true;
     if (field === 'apiKey') apiKeyDraftEdited = true;
     if (field === 'model') modelDraftEdited = true;
@@ -829,8 +907,12 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     const draft = readDraftFromInputs();
     const validated = validateOpenAIConfigForTest(draft);
     if (!validated.ok) {
+      hasValidationFeedback = true;
       applyValidationHighlights(validated.error, draft);
       setFeedback(validated.error.message, 'error');
+      if (dirty) {
+        void flush({ silent: true });
+      }
       return;
     }
 
@@ -840,6 +922,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     testSeq += 1;
     const currentTestSeq = testSeq;
     testing = true;
+    hasValidationFeedback = false;
 
     baseUrlSyntaxInvalid = false;
     apiKeySyntaxInvalid = false;
@@ -968,7 +1051,6 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     if (
       disposed ||
       testing ||
-      draftSeq !== startDraftSeq ||
       saveSeq !== startSaveSeq ||
       storageUpdateSeq !== startStorageSeq
     ) {
@@ -976,6 +1058,19 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     }
 
     if (loaded === null) {
+      return;
+    }
+
+    if (draftSeq !== startDraftSeq) {
+      if (pendingWriteCount === 0) {
+        syncUnconflictedLastValid(loaded);
+        if (pendingFlushAfterLoad && dirty) {
+          pendingFlushAfterLoad = false;
+          const nextSilent = pendingFlushSilent;
+          pendingFlushSilent = false;
+          void flush({ silent: nextSilent });
+        }
+      }
       return;
     }
 
@@ -987,6 +1082,13 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     }
 
     if (pendingWriteCount > 0) {
+      return;
+    }
+
+    if (unsavedCloseFailure && dirty) {
+      syncUnconflictedLastValid(loaded);
+      hasValidationFeedback = false;
+      setFeedback(SAVE_FAILURE_MESSAGE, 'error');
       return;
     }
 
@@ -1016,6 +1118,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     }
 
     if (!preserveDraft) {
+      hasValidationFeedback = false;
       setFeedback('', 'neutral');
     }
   };
@@ -1054,12 +1157,21 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
 
     if (!testing && pendingWriteCount === 0) {
       syncUnconflictedLastValid(parsed);
+      if (pendingFlushAfterLoad && dirty) {
+        pendingFlushAfterLoad = false;
+        const nextSilent = pendingFlushSilent;
+        pendingFlushSilent = false;
+        void flush({ silent: nextSilent });
+      }
     }
   };
 
   const onBaseUrlEdit = (event: Event): void => handleFieldEdit('baseUrl', event);
   const onApiKeyEdit = (event: Event): void => handleFieldEdit('apiKey', event);
   const onModelEdit = (event: Event): void => handleFieldEdit('model', event);
+  const stopClipboardPropagation = (event: Event): void => {
+    event.stopPropagation();
+  };
 
   baseUrlInput.addEventListener('input', onBaseUrlEdit);
   baseUrlInput.addEventListener('compositionend', onBaseUrlEdit);
@@ -1067,6 +1179,11 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
   apiKeyInput.addEventListener('input', onApiKeyEdit);
   apiKeyInput.addEventListener('compositionend', onApiKeyEdit);
   apiKeyInput.addEventListener('blur', handleFieldBlur);
+  if (mode === 'modal') {
+    apiKeyInput.addEventListener('paste', stopClipboardPropagation);
+    apiKeyInput.addEventListener('copy', stopClipboardPropagation);
+    apiKeyInput.addEventListener('cut', stopClipboardPropagation);
+  }
   modelInput.addEventListener('input', onModelEdit);
   modelInput.addEventListener('compositionend', onModelEdit);
   modelInput.addEventListener('blur', handleFieldBlur);
@@ -1090,6 +1207,11 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       apiKeyInput.removeEventListener('input', onApiKeyEdit);
       apiKeyInput.removeEventListener('compositionend', onApiKeyEdit);
       apiKeyInput.removeEventListener('blur', handleFieldBlur);
+      if (mode === 'modal') {
+        apiKeyInput.removeEventListener('paste', stopClipboardPropagation);
+        apiKeyInput.removeEventListener('copy', stopClipboardPropagation);
+        apiKeyInput.removeEventListener('cut', stopClipboardPropagation);
+      }
       modelInput.removeEventListener('input', onModelEdit);
       modelInput.removeEventListener('compositionend', onModelEdit);
       modelInput.removeEventListener('blur', handleFieldBlur);

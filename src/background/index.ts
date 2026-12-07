@@ -14,6 +14,7 @@ import {
   validateOpenAIConfigForTest,
   writeOpenAIConfig,
 } from '../shared/openai-config.ts';
+import type { OpenAIConfig } from '../shared/openai-config.ts';
 import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_ENABLED,
@@ -122,11 +123,26 @@ export function isSupportedXUrl(url: string | undefined): boolean {
 }
 
 const storageWriteTails = new WeakMap<StorageAreaLike, Promise<void>>();
+const openAIConfigWriteVersions = new WeakMap<StorageAreaLike, number>();
 
 function runStorageWriteInOrder<T>(area: StorageAreaLike, write: () => Promise<T>): Promise<T> {
   const result = (storageWriteTails.get(area) ?? Promise.resolve()).then(write);
   storageWriteTails.set(area, result.then(() => undefined, () => undefined));
   return result;
+}
+
+async function writeVersionedOpenAIConfig(config: OpenAIConfig, area: StorageAreaLike): Promise<OpenAIConfig> {
+  const saved = await writeOpenAIConfig(config, area);
+  openAIConfigWriteVersions.set(area, (openAIConfigWriteVersions.get(area) ?? 0) + 1);
+  return saved;
+}
+
+function writeOpenAIConfigIfUnchanged(config: OpenAIConfig, area: StorageAreaLike, startVersion: number): Promise<boolean> {
+  return runStorageWriteInOrder(area, async () => {
+    if ((openAIConfigWriteVersions.get(area) ?? 0) !== startVersion) return false;
+    await writeVersionedOpenAIConfig(config, area);
+    return true;
+  });
 }
 
 export async function initializeDefaultState(storageArea: StorageAreaLike = chrome.storage.local): Promise<void> {
@@ -175,8 +191,10 @@ function safeErrorName(error: unknown): string {
   return safeErrorNames.has(name) ? name : 'UnknownError';
 }
 
-function reportSanitizedFailure(warn: BackgroundDeps['warn'], operation: string, error: unknown): void {
-  warn?.('[x-auto-translate] background operation failed', { operation, errorName: safeErrorName(error) });
+function reportSanitizedFailure(warn: BackgroundDeps['warn'], operation: string, error: unknown): string {
+  const errorName = safeErrorName(error);
+  warn?.('[x-auto-translate] background operation failed', { operation, errorName });
+  return errorName;
 }
 
 async function handleOpenAIConnectionTest(
@@ -189,6 +207,8 @@ async function handleOpenAIConnectionTest(
   const validated = validateOpenAIConfigForTest(input);
   if (!validated.ok) return openAIErrorResponse(validated.error);
 
+  const versionArea = storageArea ?? getDefaultOpenAIStorageArea();
+  const startVersion = versionArea ? (openAIConfigWriteVersions.get(versionArea) ?? 0) : 0;
   const permissions = extraDeps && 'permissions' in extraDeps
     ? extraDeps.permissions
     : (typeof chrome === 'undefined' ? null : (chrome.permissions ?? null));
@@ -219,21 +239,28 @@ async function handleOpenAIConnectionTest(
       if (alreadyGranted === false) {
         let configSaved = false;
         try {
-          const area = storageArea ?? getDefaultOpenAIStorageArea();
-          if (area) {
-            await runStorageWriteInOrder(area, () => writeOpenAIConfig(validated.config, area));
-            configSaved = true;
+          if (versionArea) {
+            configSaved = await writeOpenAIConfigIfUnchanged(validated.config, versionArea, startVersion);
           }
         } catch (saveError) {
           reportSanitizedFailure(warn, 'save_openai_config_before_fallback', saveError);
         }
-        try {
-          await extraDeps?.openFallback?.();
-        } catch (fallbackError) {
-          reportSanitizedFailure(warn, 'open_settings_window', fallbackError);
+        let fallbackOpened = false;
+        if (extraDeps?.openFallback) {
+          try {
+            await extraDeps.openFallback();
+            fallbackOpened = true;
+          } catch (fallbackError) {
+            reportSanitizedFailure(warn, 'open_settings_window', fallbackError);
+          }
         }
         const code = 'OPENAI_PERMISSION_NEEDS_GESTURE';
-        return openAIErrorResponse({ code, configSaved, message: formatOpenAIErrorMessage(code, { configSaved }) });
+        return openAIErrorResponse({
+          code,
+          configSaved,
+          fallbackOpened,
+          message: formatOpenAIErrorMessage(code, { configSaved, fallbackOpened }),
+        });
       }
     }
   } else if (await containsPermission() !== true) {
@@ -247,11 +274,16 @@ async function handleOpenAIConnectionTest(
   });
   if (!result.ok) return openAIErrorResponse(result.error);
 
-  const area = storageArea ?? getDefaultOpenAIStorageArea();
-  if (!area) throw new Error('Storage area unavailable');
-  await runStorageWriteInOrder(area, () => writeOpenAIConfig(validated.config, area));
+  let configSaved: boolean;
+  try {
+    if (!versionArea) throw new Error('Storage area unavailable');
+    configSaved = await writeOpenAIConfigIfUnchanged(validated.config, versionArea, startVersion);
+  } catch (saveError) {
+    const errorName = reportSanitizedFailure(warn, 'save_openai_config_after_test', saveError);
+    return { ok: false, error: errorName };
+  }
   const { baseUrl, model } = validated.config;
-  return { ok: true, openaiTest: { connected: true, baseUrl, model } };
+  return { ok: true, openaiTest: { connected: true, baseUrl, model, ...(configSaved ? {} : { configSaved }) } };
 }
 
 export async function handleMessage(
@@ -261,6 +293,7 @@ export async function handleMessage(
   extraDeps?: HandleMessageDeps,
 ): Promise<ExtensionResponse> {
   let handlingOpenAI = false;
+  let operation = 'handle_message';
   try {
     if (typeof message !== 'object' || message === null || Array.isArray(message)) {
       return { ok: false, error: 'INVALID_MESSAGE' };
@@ -290,14 +323,16 @@ export async function handleMessage(
     handlingOpenAI = message.type === 'GET_OPENAI_CONFIG' || message.type === 'SET_OPENAI_CONFIG' ||
       message.type === 'TEST_OPENAI_CONNECTION';
     if (message.type === 'GET_OPENAI_CONFIG') {
+      operation = 'get_openai_config';
       return { ok: true, openaiConfig: await readOpenAIConfig(storageArea) };
     }
     if (message.type === 'SET_OPENAI_CONFIG') {
+      operation = 'set_openai_config';
       const validated = validateOpenAIConfigForSave('config' in message ? message.config : undefined);
       if (!validated.ok) return openAIErrorResponse(validated.error);
       const area = storageArea ?? getDefaultOpenAIStorageArea();
       if (!area) throw new Error('Storage area unavailable');
-      const saved = await runStorageWriteInOrder(area, () => writeOpenAIConfig(validated.config, area));
+      const saved = await runStorageWriteInOrder(area, () => writeVersionedOpenAIConfig(validated.config, area));
       return { ok: true, openaiConfig: saved };
     }
     if (message.type === 'TEST_OPENAI_CONNECTION') {
@@ -313,7 +348,7 @@ export async function handleMessage(
   } catch (err) {
     const errorName = handlingOpenAI ? safeErrorName(err)
       : err instanceof Error && err.name ? err.name : 'UnknownError';
-    warn?.('[x-auto-translate] background operation failed', { operation: 'handle_message', errorName });
+    warn?.('[x-auto-translate] background operation failed', { operation, errorName });
     return { ok: false, error: errorName };
   }
 }
@@ -346,9 +381,8 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
   }
 
   async function openFallback(): Promise<void> {
-    if (!windows) return;
     const popupUrl = runtime?.getURL?.('popup/popup.html');
-    if (!popupUrl) return;
+    if (!windows || !popupUrl) throw new Error('Settings window unavailable');
 
     let existing: WindowLike | undefined;
     try {

@@ -42,6 +42,12 @@ function invalidBaseUrl(detail: BaseUrlErrorDetail): Extract<BaseUrlValidationRe
   return { ok: false, code, detail, message: formatOpenAIErrorMessage(code, { detail }) };
 }
 
+function stripTrailingSlashes(pathname: string): string {
+  let end = pathname.length;
+  while (end > 0 && pathname.charCodeAt(end - 1) === 47) end -= 1;
+  return pathname.slice(0, end);
+}
+
 export function validateAndNormalizeBaseUrl(raw: string): BaseUrlValidationResult {
   if (hasAsciiControlChars(raw)) return invalidBaseUrl('control_chars');
   const trimmed = raw.trim();
@@ -69,7 +75,7 @@ export function validateAndNormalizeBaseUrl(raw: string): BaseUrlValidationResul
   } else if (url.protocol !== 'https:') {
     return invalidBaseUrl('malformed');
   }
-  const strippedPath = url.pathname.replace(/\/+$/u, '');
+  const strippedPath = stripTrailingSlashes(url.pathname);
   return { ok: true, normalized: `${url.protocol}//${url.host}${strippedPath}` };
 }
 
@@ -98,7 +104,7 @@ export function toChatCompletionsUrl(baseUrl: string): string | null {
   const result = validateAndNormalizeBaseUrl(baseUrl);
   if (!result.ok) return null;
   const url = new URL(result.normalized);
-  const strippedPath = url.pathname.replace(/\/+$/u, '');
+  const strippedPath = stripTrailingSlashes(url.pathname);
   return strippedPath.endsWith('/chat/completions')
     ? result.normalized
     : `${result.normalized}/chat/completions`;

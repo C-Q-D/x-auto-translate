@@ -168,6 +168,7 @@ async function requestChatCompletion(options: OpenAIChatCompletionRequest): Prom
     timedOut = true;
     controller.abort();
   }, options.timeoutMs ?? OPENAI_TEST_TIMEOUT_MS);
+  let responseStatus: number | undefined;
 
   try {
     const fetchFn = options.fetchFn ?? fetch;
@@ -185,6 +186,7 @@ async function requestChatCompletion(options: OpenAIChatCompletionRequest): Prom
     }), controller.signal);
 
     const { status } = response;
+    responseStatus = status;
     if (response.type === 'opaqueredirect' || (status >= 300 && status <= 399)) {
       safeCancelBody(response);
       return fail('OPENAI_REDIRECT_BLOCKED', status);
@@ -224,9 +226,9 @@ async function requestChatCompletion(options: OpenAIChatCompletionRequest): Prom
     if (content === null) return fail('OPENAI_INVALID_RESPONSE', status);
     return openAIOkResult({ content, httpStatus: status, config: validated.config });
   } catch (error) {
-    if (timedOut) return fail('OPENAI_TIMEOUT');
-    if (externallyAborted) return fail('OPENAI_CANCELLED');
-    return fail(isRedirectError(error) ? 'OPENAI_REDIRECT_BLOCKED' : 'OPENAI_NETWORK_ERROR');
+    if (timedOut) return fail('OPENAI_TIMEOUT', responseStatus);
+    if (externallyAborted) return fail('OPENAI_CANCELLED', responseStatus);
+    return fail(isRedirectError(error) ? 'OPENAI_REDIRECT_BLOCKED' : 'OPENAI_NETWORK_ERROR', responseStatus);
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onAbort);

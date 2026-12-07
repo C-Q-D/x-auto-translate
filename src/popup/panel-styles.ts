@@ -353,7 +353,7 @@ body {
   font-size: 13px;
   line-height: 1.45;
   overflow-y: auto;
-  overflow-x: hidden;
+  overflow-x: auto;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -722,6 +722,11 @@ body {
   background: var(--lumno-color-input-focus-bg);
   outline: none;
   box-shadow: none;
+}
+
+.text-input:focus-visible:not(:disabled) {
+  outline: 1.5px solid var(--lumno-color-focus-ring);
+  outline-offset: 1px;
 }
 
 .text-input.is-invalid,

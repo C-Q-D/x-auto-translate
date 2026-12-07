@@ -14,7 +14,7 @@ export type ExtensionResponse =
   | { ok: true; enabled: boolean }
   | { ok: true; batchSize: number }
   | { ok: true; openaiConfig: OpenAIConfig }
-  | { ok: true; openaiTest: { connected: true; baseUrl: string; model: string } }
+  | { ok: true; openaiTest: { connected: true; baseUrl: string; model: string; configSaved?: boolean } }
   | { ok: false; error: string; openaiError?: OpenAIError };
 
 export type ContentCommandMessage = { type: 'TOGGLE_SETTINGS_PANEL' };
