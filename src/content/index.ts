@@ -247,7 +247,9 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   let mountedCacheMeta = new WeakMap<HTMLElement, TranslationCacheEntry>();
   const rootOwnerTextEl = new WeakMap<Element, HTMLElement>();
   let mountedArticleRoots = new WeakMap<Element, { textEl: HTMLElement; root: Element; routeKey: string }>();
+  const mountedFailedMeta = new WeakMap<Element, { error: StructuredError; sourceHash: string }>();
   const llmStatusOwner = new WeakMap<Element, PendingLlmRequest>();
+  const preservedLlmHintSourceHash = new WeakMap<Element, string>();
   let pendingMountFrames = new WeakSet<HTMLElement>();
   let observedArticles = new WeakSet<Element>();
   const queue = new SerialTranslationQueue(1, deps.maxPendingQueue ?? 50);
@@ -552,7 +554,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const root = mountErrorState(textEl, tweetId, error, () => retryTweet(tweetId, textEl, error, sourceHash), {
       onLlmRetranslate: () => retranslateWithLlm(tweetId, textEl, { error, sourceHash }),
     });
+    mountedFailedMeta.set(root, { error, sourceHash });
     rememberMountedRoot(textEl, root);
+  }
+
+  function rebindFailedEntry(root: Element, tweetId: string, textEl: HTMLElement, source: SourceFingerprint): void {
+    if (root.getAttribute('data-xat-root') !== tweetId) return;
+    const failed = mountedFailedMeta.get(root);
+    if (failed?.sourceHash === source.sourceHash) mountFailedEntry(textEl, tweetId, failed.error, failed.sourceHash);
   }
 
   function rememberMountedRoot(textEl: HTMLElement, root: Element): void {
@@ -714,27 +723,18 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     textEl: HTMLElement,
     pending: PendingLlmRequest,
     status: Exclude<Parameters<typeof setLlmInlineStatus>[2], { kind: 'loading' }>,
+    expandedSourceHash?: string,
   ): void {
     const root = textEl.nextElementSibling;
     if (root && llmStatusOwner.get(root) === pending) {
       llmStatusOwner.delete(root);
-      root.setAttribute('data-xat-state', 'failed');
-      root.replaceChildren();
-      if (status.kind === 'hint') {
-        const action = textEl.ownerDocument.createElement('button');
-        action.type = 'button';
-        action.textContent = '大模型重翻';
-        action.setAttribute('data-xat-llm-retranslate', 'true');
-        action.addEventListener('click', (event) => {
-          event.stopPropagation();
-          retranslateWithLlm(pending.tweetId, textEl, pending.originError);
-        });
-        root.append(action);
-      }
-      rememberMountedRoot(textEl, root);
+      mountFailedEntry(textEl, pending.tweetId,
+        pending.originError?.error ?? { code: 'X_NATIVE_UNAVAILABLE', message: '暂未翻译' }, pending.source.sourceHash);
     }
+    const preserveHash = expandedSourceHash ??
+      (mountedCacheMeta.get(textEl)?.sourceTruncated && !pending.source.sourceTruncated ? pending.source.sourceHash : undefined);
     const row = setLlmInlineStatus(textEl, pending.tweetId, status);
-    if (row) llmStatusOwner.set(row, pending);
+    if (row && preserveHash !== undefined) preservedLlmHintSourceHash.set(row, preserveHash);
   }
 
   function retranslateWithLlm(tweetId: string, textEl: HTMLElement, originError?: PendingLlmRequest['originError']): void {
@@ -773,8 +773,6 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       response = await sendMessage({ type: 'TRANSLATE_WITH_OPENAI', requestId, tweetId, encodedText: encoded.encodedText });
     } catch {
       // A disconnected runtime is handled by the same inline error as a missing response.
-    } finally {
-      if (pendingLlmTargets.get(tweetId) === pending) removePendingLlm(tweetId);
     }
     if (pending.cancelled || !isCurrentRun(generation)) return;
 
@@ -811,23 +809,24 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       const { code, httpStatus } = error;
       warnFn('[x-auto-translate] llm translation failed', { tweetId, code, ...(httpStatus !== undefined ? { httpStatus } : {}) });
     }
-    updateLlmTargets(pending, (targetEl) => {
+    updateLlmTargets(pending, (targetEl, expandedSourceHash) => {
       showLlmResult(targetEl, pending, status.kind === 'hint' ? { kind: 'hint', message: status.message } : {
         ...status,
         kind: 'error',
         onRetry: () => retranslateWithLlm(tweetId, targetEl, pending.originError),
-      });
+      }, expandedSourceHash);
     }, status.kind === 'hint' ? 'keep-result' : 'retry');
   }
 
   function updateLlmTargets(
     pending: PendingLlmRequest,
-    update: (textEl: HTMLElement) => void,
+    update: (textEl: HTMLElement, expandedSourceHash?: string) => void,
     onExpanded: 'retry' | 'keep-result' | 'clear' = 'retry',
   ): void {
     const { tweetId, source, generation, targets } = pending;
     scheduleFrame(() => {
       if (pending.cancelled || !isCurrentRun(generation)) return;
+      if (pendingLlmTargets.get(tweetId) === pending) removePendingLlm(tweetId);
       for (const textEl of targets) {
         const root = textEl.nextElementSibling;
         const placeholderOwner = root && llmStatusOwner.get(root);
@@ -845,13 +844,13 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         if (owner !== pending) continue;
         const live = onExpanded !== 'clear' && source.sourceTruncated ? getLiveLookupTarget(tweetId, textEl) : undefined;
         if (live && !live.source.sourceTruncated) {
-          if (onExpanded === 'keep-result') update(textEl);
+          if (onExpanded === 'keep-result') update(textEl, live.source.sourceHash);
           else {
             showLlmResult(textEl, pending, {
               kind: 'error',
               message: '正文已展开，请重试全文',
               onRetry: () => retranslateWithLlm(tweetId, textEl, pending.originError),
-            });
+            }, live.source.sourceHash);
           }
         } else if (placeholder) {
           root?.remove();
@@ -934,6 +933,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         return;
       }
       let translatedEntry: TranslationCacheEntry | undefined;
+      const cacheableEntry = result.ok && (result.data.provider !== 'chrome-offline' || isSourceCurrent());
       if (result.ok) {
         const nowMs = nowFn();
         const { provider, translated } = result.data;
@@ -945,7 +945,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
           updatedAt: nowMs,
         };
         translatedEntry = record;
-        if (provider !== 'chrome-offline' || isSourceCurrent()) {
+        if (cacheableEntry) {
           translatedEntry = setMemoryCache(record);
           void persistentCache?.set(entry).then((status) => {
             if (status === 'skipped_llm_priority' && memoryCache.get(tweetId) === record) {
@@ -978,10 +978,9 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
               }
             }
           }
-          const primarySourceIsCurrent = !extraTargets?.size || matchesTweetSource(tweetId, textEl, source);
           for (const targetEl of targets) {
             const extra = extraTargets?.has(targetEl) ? getLiveLookupTarget(tweetId, targetEl) : undefined;
-            if (extra && (refreshed || (translatedEntry && !primarySourceIsCurrent && extra.source.sourceTruncated))) continue;
+            if (extra && (refreshed || (translatedEntry && !cacheableEntry && extra.source.sourceTruncated))) continue;
             const compatibleExtra = extra && translatedEntry && canUseCachedEntry(translatedEntry, extra.source);
             const failedExtra = extra && !result.ok && result.error.code !== 'CANCELLED';
             if (!compatibleExtra && !failedExtra && !matchesTweetSource(tweetId, targetEl, source)) {
@@ -1184,6 +1183,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         mountCacheHit(tweetId, article, textEl, cached);
       } else {
         const placeholder = mountLoadingState(textEl, tweetId);
+        rememberMountedRoot(textEl, placeholder);
         const status = placeholder.querySelector('[data-xat-status="loading"]');
         if (status) status.textContent = '大模型翻译中…';
         llmStatusOwner.set(placeholder, pending);
@@ -1271,6 +1271,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (!candidate) return;
 
     const { tweetId, textEl, isTruncated } = candidate;
+    const replacementSource = staleRoot ? fingerprintSource(textEl, isTruncated) : undefined;
+    if (staleRoot && replacementSource) rebindFailedEntry(staleRoot, tweetId, textEl, replacementSource);
     const runGeneration = queue.currentGeneration;
     scheduler.syncMemberArticle(tweetId, article);
     const hasPendingLlm = pendingLlmTargets.has(tweetId);
@@ -1280,13 +1282,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const targets = pendingTargets.get(tweetId);
     let state: string | null = null;
     let mounted: TranslationCacheEntry | undefined;
-    let llmOwner: PendingLlmRequest | undefined;
+    let llmRow: Element | null = null;
     if (sibling?.getAttribute('data-xat-root') === tweetId) {
       state = sibling.getAttribute('data-xat-state');
-      const llmRow = sibling.querySelector('[data-xat-llm-status]');
-      llmOwner = llmRow ? llmStatusOwner.get(llmRow) : llmStatusOwner.get(sibling);
-      if (state === 'loading' && llmOwner && !llmOwner.cancelled) return;
-      if (!hasPendingLlm && !(llmOwner && !llmOwner.cancelled) && llmRow?.getAttribute('data-xat-llm-status') === 'loading') {
+      llmRow = sibling.querySelector('[data-xat-llm-status]');
+      const llmOwner = llmStatusOwner.get(llmRow ?? sibling);
+      if (llmOwner && !llmOwner.cancelled && pendingLlmTargets.get(tweetId) === llmOwner &&
+          (state === 'loading' || (llmOwner.source.sourceTruncated && !isTruncated))) return;
+      if (!hasPendingLlm && llmRow?.getAttribute('data-xat-llm-status') === 'loading') {
         clearLlmInlineStatus(textEl, tweetId);
       }
       if (state === 'translated') {
@@ -1302,12 +1305,11 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const canUpgradeFailed = !hasPendingLlm && state === 'failed';
     if (keepCurrentState && !hasPendingLlm && !canUpgradeFailed) return;
 
-    const source = fingerprintSource(textEl, isTruncated);
+    const source = replacementSource ?? fingerprintSource(textEl, isTruncated);
     if (attachPendingLlmTarget(tweetId, article, textEl, source)) return;
-    if (llmOwner && !llmOwner.cancelled && ((!isTruncated && llmOwner.source.sourceTruncated) ||
-        (mounted && !canUseCachedEntry(mounted, source)))) {
+    if (llmRow && preservedLlmHintSourceHash.get(llmRow) === source.sourceHash) {
       const cached = readMemoryCache(tweetId, source);
-      if (cached && !cached.sourceTruncated) {
+      if (cached?.tier === 'llm' && cached !== mounted) {
         mountCacheHit(tweetId, article, textEl, cached, isShowingOriginal(sibling ?? undefined));
       }
       return;
@@ -1328,7 +1330,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
     const cached = readMemoryCache(tweetId, source);
     if (cached) {
-      mountCacheHit(tweetId, article, textEl, cached, isShowingOriginal(staleRoot));
+      const showOriginal = staleRoot?.getAttribute('data-xat-root') === tweetId && isShowingOriginal(staleRoot);
+      mountCacheHit(tweetId, article, textEl, cached, showOriginal);
       return;
     }
     if (!persistentCache || targets || pendingExpands.get(tweetId)?.mode === 'admit') {
@@ -1486,25 +1489,29 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         observedArticles.add(article);
         intersectionObserver.observe(article);
       }
-      let showOriginal = false;
-      if (replaced) {
-        const pending = pendingExpands.get(mounted.root.getAttribute('data-xat-root') ?? '');
-        if (pending?.mode === 'cache-hit' && pending.article === article && pending.textEl === mounted.textEl) continue;
-        showOriginal = isShowingOriginal(mounted.root);
-        mounted.root.remove();
-        mountedArticleRoots.delete(article);
-        if (mounted.textEl.hasAttribute('data-xat-hidden')) restoreHiddenTextEl(mounted.textEl);
-      }
       const candidate = extractFeedCandidate(article);
       if (!candidate) continue;
       const { tweetId, textEl, isTruncated } = candidate;
-      if (!replaced) showOriginal = isShowingOriginal(removeStaleTranslationRoot(article, textEl));
+      let staleRoot: Element | undefined;
+      if (replaced) {
+        const pending = pendingExpands.get(mounted.root.getAttribute('data-xat-root') ?? '');
+        if (pending?.mode === 'cache-hit' && pending.article === article && pending.textEl === mounted.textEl) continue;
+        staleRoot = mounted.root;
+        mounted.root.remove();
+        mountedArticleRoots.delete(article);
+        if (mounted.textEl.hasAttribute('data-xat-hidden')) restoreHiddenTextEl(mounted.textEl);
+      } else {
+        staleRoot = removeStaleTranslationRoot(article, textEl);
+      }
+      const replacementSource = staleRoot ? fingerprintSource(textEl, isTruncated) : undefined;
+      if (staleRoot && replacementSource) rebindFailedEntry(staleRoot, tweetId, textEl, replacementSource);
       scheduler.syncMemberArticle(tweetId, article);
       if ((!pendingLlmTargets.has(tweetId) && hasSettledRoot(tweetId, textEl)) ||
           pendingTargets.get(tweetId)?.has(textEl) || pendingMountFrames.has(textEl) ||
           hasPendingAdmitExpand(tweetId, textEl)) continue;
 
-      const target = { article, textEl, source: fingerprintSource(textEl, isTruncated), showOriginal };
+      const showOriginal = staleRoot?.getAttribute('data-xat-root') === tweetId && isShowingOriginal(staleRoot);
+      const target = { article, textEl, source: replacementSource ?? fingerprintSource(textEl, isTruncated), showOriginal };
       const group = candidates.get(tweetId);
       if (group) group.push(target);
       else candidates.set(tweetId, [target]);
