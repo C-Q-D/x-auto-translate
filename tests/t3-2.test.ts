@@ -8,6 +8,7 @@ import {
   OPENAI_TEST_TIMEOUT_MS,
   OPENAI_TRANSLATE_SYSTEM_PROMPT,
   OPENAI_TRANSLATE_TIMEOUT_MS,
+  testOpenAIConnection,
   translateWithOpenAI,
 } from '../src/background/openai-client.ts';
 import { createChromeOfflineAdapter } from '../src/content/chrome-offline-adapter.ts';
@@ -19,10 +20,10 @@ import {
 } from '../src/content/format-guard.ts';
 import { createFreeTierTranslator } from '../src/content/free-tier-translator.ts';
 import { createContentController } from '../src/content/index.ts';
-import type { ContentControllerDeps } from '../src/content/index.ts';
+import type { ContentControllerDeps, StorageChangeListener } from '../src/content/index.ts';
 import { decodeOpenAITranslation, encodePostForOpenAI } from '../src/content/openai-codec.ts';
 import { mountLoadingState } from '../src/content/renderer.ts';
-import { buildSourceFingerprint, CACHE_TTL_MS, createPersistentTranslationCache } from '../src/shared/cache.ts';
+import { buildSourceFingerprint, CACHE_TTL_MS, createPersistentTranslationCache, makeCacheKey } from '../src/shared/cache.ts';
 import type { CacheTier, TranslationCacheEntry } from '../src/shared/cache.ts';
 import { errResult, formatOpenAIErrorMessage, okResult } from '../src/shared/errors.ts';
 import type { OpenAIErrorCode, Result, TranslatedPost } from '../src/shared/errors.ts';
@@ -64,6 +65,12 @@ function candidate(article: Element) {
 function sourceOf(article: Element) {
   const { textEl, isTruncated } = candidate(article);
   return buildSourceFingerprint(extractCanonicalSourceText(textEl), extractPlainComparableText(textEl), isTruncated);
+}
+
+function markFolded(article: HTMLElement) {
+  const showMore = article.ownerDocument.createElement('button');
+  showMore.setAttribute('data-testid', 'tweet-text-show-more-link');
+  article.append(showMore);
 }
 
 function postRoot(article: Element) {
@@ -140,7 +147,7 @@ function createHarness(deps: ContentControllerDeps = {}) {
   const events = new EventTarget();
   const added: string[] = [];
   const removed: string[] = [];
-  const win: NonNullable<ContentControllerDeps['win']> = {
+  const win = {
     scrollY: 0,
     addEventListener(type, listener, options) {
       added.push(type);
@@ -150,19 +157,27 @@ function createHarness(deps: ContentControllerDeps = {}) {
       removed.push(type);
       events.removeEventListener(type, listener, options);
     },
-  };
+  } satisfies NonNullable<ContentControllerDeps['win']>;
   const frames: Array<() => void> = [];
   const calls: string[] = [];
   const messages: ExtensionMessage[] = [];
   const warnings: Array<{ message: string; context: Record<string, unknown> }> = [];
   let route = '/home';
+  let intersection: ((articles: Element[]) => void) | undefined;
   let mutation: (() => void) | undefined;
   const controller = createContentController({
     doc, win, now: () => nowStart, getRouteKey: () => route, persistentCache: null,
-    createIntersectionObserver: () => ({
-      root: null, rootMargin: '', thresholds: [],
-      observe() {}, unobserve() {}, disconnect() {}, takeRecords: () => [],
-    }),
+    createIntersectionObserver(callback) {
+      const observer: IntersectionObserver = {
+        root: null, rootMargin: '', thresholds: [],
+        observe() {}, unobserve() {}, disconnect() {}, takeRecords: () => [],
+      };
+      intersection = (articles) => {
+        const entries = articles.map((target) => ({ target, isIntersecting: true }));
+        callback(entries as IntersectionObserverEntry[], observer);
+      };
+      return observer;
+    },
     createMutationObserver(callback) {
       const observer: MutationObserver = { observe() {}, disconnect() {}, takeRecords: () => [] };
       mutation = () => callback([], observer);
@@ -194,6 +209,8 @@ function createHarness(deps: ContentControllerDeps = {}) {
     },
     setRoute(next: string) { route = next; },
     dispatch(type: string) { events.dispatchEvent(new Event(type)); },
+    intersect(...articles: Element[]) { assert.ok(intersection); intersection(articles); },
+    scrollTo(y: number) { win.scrollY = y; events.dispatchEvent(new Event('scroll')); },
     scan() { assert.ok(mutation); mutation(); flushFrames(); },
     async render() { await settle(); flushFrames(); },
   };
@@ -996,9 +1013,7 @@ for (const tier of ['free', 'llm'] as const) {
     detail.remove();
 
     const folded = h.append();
-    const showMore = h.doc.createElement('button');
-    showMore.setAttribute('data-testid', 'tweet-text-show-more-link');
-    folded.append(showMore);
+    markFolded(folded);
     assert.equal(candidate(folded).isTruncated, true);
     h.controller.handleArticleVisible(folded);
     await h.render();
@@ -1074,3 +1089,343 @@ test('automatic translation and a double free failure make no model call with va
   assert.equal(llmFetches, 1);
   assert.equal(postRoot(failed).getAttribute('data-xat-tier'), 'llm');
 });
+
+test('manual requests wait for a queued key clear and cancellation skips the subsequent storage read', async () => {
+  const { area } = storedArea({ [STORAGE_KEYS.OPENAI_CONFIG]: config });
+  const writeStarted = deferred<void>();
+  const releaseWrite = deferred<void>();
+  const read = area.get;
+  const write = area.set;
+  let reads = 0;
+  let permissionChecks = 0;
+  let fetches = 0;
+  area.get = (keys) => { reads += 1; return read(keys); };
+  area.set = async (items) => {
+    writeStarted.resolve();
+    await releaseWrite.promise;
+    await write(items);
+  };
+  const deps: HandleMessageDeps = {
+    permissions: {
+      contains: async () => { permissionChecks += 1; return true; },
+      request: async () => assert.fail('Unexpected permission request'),
+    },
+    fetchFn: async () => { fetches += 1; return chatResponse('不应发送旧密钥'); },
+  };
+  const clear = handleMessage({ type: 'SET_OPENAI_CONFIG', config: { ...config, apiKey: '' } }, area);
+  await writeStarted.promise;
+  const { textEl, tweetId } = candidate(createHarness().append());
+  const request = {
+    type: 'TRANSLATE_WITH_OPENAI', tweetId, requestId: 'wait-for-key-clear',
+    encodedText: encodePostForOpenAI(tweetId, textEl).encodedText,
+  };
+  const translation = handleMessage(request, area, undefined, deps);
+  const cancelled = handleMessage({ ...request, requestId: 'cancel-before-key-clear' }, area, undefined, deps);
+  const cancelResponse = await handleMessage({ type: 'CANCEL_OPENAI_REQUEST', requestId: 'cancel-before-key-clear' }, area);
+  await settle();
+  const readsBeforeClear = reads;
+  releaseWrite.resolve();
+
+  assert.equal((await clear).ok, true);
+  assertOpenAIError(await translation, 'OPENAI_NOT_CONFIGURED');
+  assertOpenAIError(await cancelled, 'OPENAI_CANCELLED');
+  assert.equal(readsBeforeClear, 0);
+  assert.equal(reads, 1);
+  assert.deepEqual(cancelResponse, { ok: true, cancelled: true });
+  assert.equal(permissionChecks, 0);
+  assert.equal(fetches, 0);
+});
+
+test('a length-limited model reply leaves the prior translation and cache intact while probe still accepts it', async () => {
+  const response = () => Response.json({
+    choices: [{ finish_reason: 'length', message: { content: '被截断的半句' } }],
+  });
+  const probe = await testOpenAIConnection(config, { fetchFn: async () => response() });
+  assert.equal(probe.ok, true);
+
+  const { area } = storedArea({ [STORAGE_KEYS.OPENAI_CONFIG]: config });
+  const cache = makeCache();
+  const h = createHarness({
+    persistentCache: cache,
+    sendMessage: (message) => handleMessage(message, area, undefined, {
+      permissions: { contains: async () => true, request: async () => assert.fail('Unexpected permission request') },
+      fetchFn: async () => response(),
+    }),
+  });
+  const post = h.append();
+  const { tweetId } = candidate(post);
+  h.controller.start();
+  await h.render();
+  const root = postRoot(post);
+  startLlm(post);
+  await h.render();
+  assert.strictEqual(postRoot(post), root);
+  assert.equal(root.getAttribute('data-xat-tier'), 'free');
+  assert.equal(find(root, '[data-xat-llm-message]').textContent, formatOpenAIErrorMessage('OPENAI_INVALID_RESPONSE'));
+  assert.deepEqual(h.warnings.at(-1)?.context, { tweetId, code: 'OPENAI_INVALID_RESPONSE', httpStatus: 200 });
+  assert.equal((await cache.get(tweetId, sourceOf(post)))?.translated.text, '免费译文');
+});
+
+test('the client and background translation calls both arm a 45-second timeout', async (t) => {
+  const timers = t.mock.method(globalThis, 'setTimeout');
+  const { textEl, tweetId } = candidate(createHarness().append());
+  const { encodedText } = encodePostForOpenAI(tweetId, textEl);
+  const fetchFn: typeof fetch = async () => chatResponse('在超时前完成');
+  assert.equal((await translateWithOpenAI(config, encodedText, { fetchFn })).ok, true);
+  assert.deepEqual(timers.mock.calls.map(({ arguments: [, delay] }) => delay), [45_000]);
+
+  timers.mock.resetCalls();
+  const { area } = storedArea({ [STORAGE_KEYS.OPENAI_CONFIG]: config });
+  assert.equal((await handleMessage({ type: 'TRANSLATE_WITH_OPENAI', requestId: 'timeout', tweetId, encodedText }, area,
+    undefined, {
+      permissions: { contains: async () => true, request: async () => assert.fail('Unexpected permission request') },
+      fetchFn,
+    })).ok, true);
+  const delays = timers.mock.calls.map(({ arguments: [, delay] }) => delay);
+  assert.equal(delays.at(-1), 45_000);
+  assert.ok(!delays.includes(15_000));
+});
+
+test('checking the full post keeps its folded LLM cache, but an author edit invalidates it', async () => {
+  const cache = makeCache();
+  let reads = 0;
+  let freeRequests = 0;
+  const h = createHarness({
+    persistentCache: {
+      ...cache,
+      get(tweetId, source) { reads += 1; return cache.get(tweetId, source); },
+    },
+    translate: async (id) => ++freeRequests === 1
+      ? okResult(translatedPost(id, '列表免费译文')) : errResult('NETWORK_ERROR', 'The detail translation failed'),
+    sendMessage: async (message) => llmSuccess(message, '列表手动译文'),
+  });
+  const folded = h.append();
+  markFolded(folded);
+  const { tweetId } = candidate(folded);
+  const listSource = sourceOf(folded);
+  h.controller.start();
+  await h.render();
+  startLlm(folded);
+  await h.render();
+  folded.remove();
+  h.setRoute('/sample_org/status/' + tweetId);
+  h.dispatch('popstate');
+
+  const full = h.append();
+  candidate(full).textEl.append(' The full post ends with an additional paragraph.');
+  h.controller.handleArticleVisible(full);
+  await h.render();
+  assert.equal(postRoot(full).getAttribute('data-xat-state'), 'failed');
+  assert.equal(reads, 1);
+  assert.equal((await cache.get(tweetId, listSource))?.translated.text, '列表手动译文');
+
+  full.remove();
+  h.setRoute('/home');
+  h.dispatch('popstate');
+  const reopened = h.append();
+  markFolded(reopened);
+  h.controller.handleArticleVisible(reopened);
+  await h.render();
+  assert.equal(reads, 1, 'the failed detail lookup should also leave the memory entry intact');
+  assert.deepEqual(h.calls, [tweetId, tweetId]);
+  assert.equal(postRoot(reopened).getAttribute('data-xat-tier'), 'llm');
+  assert.match(find(postRoot(reopened), '[data-xat-body]').textContent ?? '', /列表手动译文/);
+  candidate(full).textEl.prepend('The author edited the beginning of this post. ');
+  assert.equal((await cache.getMany([{ tweetId, source: sourceOf(full) }])).size, 0);
+  assert.equal(await cache.get(tweetId, listSource), null);
+});
+
+test('a local LLM cache write from another tab takes priority over an already mounted free translation', async () => {
+  const cache = makeCache();
+  let change: StorageChangeListener | undefined;
+  const tabA = createHarness({
+    persistentCache: cache,
+    readEnabledFn: async () => true,
+    addStorageChangeListener(listener) { change = listener; },
+  });
+  const original = tabA.append();
+  const { tweetId } = candidate(original);
+  await tabA.controller.bootstrap();
+  await tabA.render();
+  assert.equal(postRoot(original).getAttribute('data-xat-tier'), 'free');
+
+  const tabB = createHarness({
+    persistentCache: cache,
+    sendMessage: async (message) => llmSuccess(message, '另一标签页的大模型译文'),
+  });
+  const duplicate = tabB.append();
+  tabB.controller.start();
+  await tabB.render();
+  startLlm(duplicate);
+  await tabB.render();
+  const saved = await cache.get(tweetId, sourceOf(original));
+  assert.ok(saved);
+  assert.equal(saved.tier, 'llm');
+  assert.ok(change);
+
+  const key = makeCacheKey(tweetId);
+  change({ [key]: { newValue: saved } }, 'session');
+  change({ [key]: { newValue: { ...saved, createdAt: nowStart - CACHE_TTL_MS, updatedAt: nowStart - CACHE_TTL_MS } } }, 'local');
+  change({ [makeCacheKey('1000000000000000080')]: { newValue: saved } }, 'local');
+  tabA.controller.handleArticleVisible(original);
+  await tabA.render();
+  assert.equal(postRoot(original).getAttribute('data-xat-tier'), 'free');
+
+  change({ [key]: { newValue: saved } }, 'local');
+  tabA.controller.handleArticleVisible(original);
+  await tabA.render();
+  assert.equal(postRoot(original).getAttribute('data-xat-tier'), 'llm');
+  assert.match(find(postRoot(original), '[data-xat-body]').textContent ?? '', /另一标签页的大模型译文/);
+  assert.deepEqual(tabA.calls, [tweetId]);
+  assert.deepEqual(tabA.messages, []);
+});
+
+test('a losing free cache write evicts its memory entry so remount reads the winning LLM translation', async () => {
+  const cache = makeCache();
+  const free = deferred<Result<TranslatedPost>>();
+  const outcomes: Array<Awaited<ReturnType<typeof cache.set>>> = [];
+  let reads = 0;
+  const h = createHarness({
+    persistentCache: {
+      ...cache,
+      get(tweetId, source) { reads += 1; return cache.get(tweetId, source); },
+      async set(entry) {
+        const outcome = await cache.set(entry);
+        outcomes.push(outcome);
+        return outcome;
+      },
+    },
+    translate: () => free.promise,
+  });
+  const initial = h.append('mention');
+  const { tweetId } = candidate(initial);
+  h.controller.start();
+  await h.render();
+  assert.deepEqual(h.calls, [tweetId]);
+  await cache.set(cacheValue(initial, 'llm', '持久化中的大模型译文'));
+  free.resolve(okResult(translatedPost(tweetId, '晚到的免费译文')));
+  await h.render();
+  assert.deepEqual(outcomes, ['skipped_llm_priority']);
+  assert.equal(h.controller.getState().cacheSize, 0);
+
+  initial.remove();
+  const recycled = h.append('mention');
+  h.controller.handleArticleVisible(recycled);
+  await h.render();
+  assert.equal(reads, 1);
+  assert.equal(postRoot(recycled).getAttribute('data-xat-tier'), 'llm');
+  assert.match(find(postRoot(recycled), '[data-xat-body]').textContent ?? '', /持久化中的大模型译文/);
+  assert.deepEqual(h.calls, [tweetId]);
+});
+
+for (const outcome of ['success', 'failure'] as const) {
+  test(`a detached failed post clears loading and remounts correctly after LLM ${outcome}`, async () => {
+    const model = deferred<ExtensionResponse>();
+    const h = createHarness({
+      translate: async () => errResult('NETWORK_ERROR', 'Free translation failed'),
+      sendMessage: () => model.promise,
+    });
+    const article = h.append('mention');
+    const { tweetId } = candidate(article);
+    h.controller.start();
+    await h.render();
+    const root = postRoot(article);
+    const button = startLlm(article);
+    const recycled = article.cloneNode(true) as HTMLElement;
+    article.remove();
+    model.resolve(outcome === 'success' ? llmSuccess(h.messages[0], '离屏期间完成的大模型译文')
+      : llmFailure('OPENAI_TIMEOUT'));
+    await h.render();
+    assert.equal(root.querySelector('[data-xat-llm-status]'), null);
+    assert.equal(button.disabled, false);
+    assert.ok(recycled.querySelector('[data-xat-llm-status="loading"]'));
+
+    h.doc.body.append(article, recycled);
+    h.controller.handleArticleVisible(article);
+    h.controller.handleArticleVisible(recycled);
+    await h.render();
+    for (const post of [article, recycled]) {
+      assert.equal(post.querySelector('[data-xat-llm-status]'), null);
+      assert.equal(find<HTMLButtonElement>(postRoot(post), '[data-xat-llm-retranslate]').disabled, false);
+      if (outcome === 'success') {
+        assert.equal(postRoot(post).getAttribute('data-xat-tier'), 'llm');
+        assert.match(find(postRoot(post), '[data-xat-body]').textContent ?? '', /离屏期间完成的大模型译文/);
+      } else {
+        assert.equal(postRoot(post).getAttribute('data-xat-state'), 'failed');
+        assert.equal(find<HTMLButtonElement>(postRoot(post), '[data-xat-retry]').disabled, false);
+      }
+    }
+    if (outcome === 'failure') assert.strictEqual(postRoot(article), root);
+    assert.deepEqual(h.calls, [tweetId]);
+    assert.equal(h.messages.length, 1);
+  });
+}
+
+test('releasing standby attaches duplicate targets to the in-flight manual translation', async () => {
+  const cache = makeCache();
+  const model = deferred<ExtensionResponse>();
+  const h = createHarness({ initialBatchSize: 1, persistentCache: cache, sendMessage: () => model.promise });
+  const first = h.append();
+  const standby = h.append('mention');
+  h.controller.start();
+  await h.render();
+  assert.equal(h.controller.getState().standbyCount, 1);
+  assert.equal(standby.querySelector('[data-xat-root]'), null);
+
+  await cache.set(cacheValue(standby, 'free', '该帖已有的免费译文'));
+  const visibleCopy = h.append('mention');
+  h.scan();
+  await h.render();
+  assert.equal(postRoot(visibleCopy).getAttribute('data-xat-tier'), 'free');
+  startLlm(visibleCopy);
+  h.intersect(first);
+  h.scrollTo(200);
+  await h.render();
+  assert.equal(h.controller.getState().standbyCount, 0);
+  assert.equal(h.controller.getState().currentBatchUsed, 0);
+  assert.equal(postRoot(standby).getAttribute('data-xat-tier'), 'free');
+  assert.ok(postRoot(standby).querySelector('[data-xat-llm-status="loading"]'));
+
+  model.resolve(llmSuccess(h.messages[0], '两处都显示的大模型译文'));
+  await h.render();
+  for (const post of [standby, visibleCopy]) {
+    assert.equal(postRoot(post).getAttribute('data-xat-tier'), 'llm');
+    assert.equal(post.querySelector('[data-xat-llm-status]'), null);
+    assert.match(find(postRoot(post), '[data-xat-body]').textContent ?? '', /两处都显示的大模型译文/);
+  }
+  assert.deepEqual(h.calls, [candidate(first).tweetId]);
+  assert.equal(h.messages.length, 1);
+});
+
+for (const full of [false, true]) {
+  test(`manual translation of a cache hit leaves a ${full ? 'full' : 'partially used'} batch unchanged`, async () => {
+    const cache = makeCache();
+    const model = deferred<ExtensionResponse>();
+    const h = createHarness({ initialBatchSize: 2, persistentCache: cache, sendMessage: () => model.promise });
+    const cached = h.append('mention');
+    await cache.set(cacheValue(cached, 'free', '已缓存的免费译文'));
+    const first = h.append();
+    if (full) {
+      h.append('links', '1000000000000000021');
+      h.append('links', '1000000000000000022');
+    }
+    h.controller.start();
+    await h.render();
+    const before = h.controller.getState();
+    assert.equal(before.currentBatchUsed, full ? before.currentBatchLimit : 1);
+    assert.equal(before.standbyCount, full ? 1 : 0);
+    assert.equal(h.calls[0], candidate(first).tweetId);
+    assert.ok(!h.calls.includes(candidate(cached).tweetId));
+
+    startLlm(cached);
+    assert.equal(h.messages.length, 1);
+    assert.equal(h.controller.getState().currentBatchUsed, before.currentBatchUsed);
+    assert.equal(h.controller.getState().standbyCount, before.standbyCount);
+    model.resolve(llmSuccess(h.messages[0], '批次调度之外完成的大模型译文'));
+    await h.render();
+    assert.equal(postRoot(cached).getAttribute('data-xat-tier'), 'llm');
+    assert.equal(h.controller.getState().currentBatchUsed, before.currentBatchUsed);
+    assert.equal(h.controller.getState().standbyCount, before.standbyCount);
+    assert.equal(h.calls.length, full ? 2 : 1);
+  });
+}

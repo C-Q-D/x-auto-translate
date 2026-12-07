@@ -1,10 +1,14 @@
 import {
+  CACHE_KEY_PREFIX,
   CACHE_SCHEMA_VERSION,
   CACHE_TTL_MS,
   buildSourceFingerprint,
   createPersistentTranslationCache,
+  isCacheKey,
   isEntryExpired,
   isSourceCompatible,
+  isTruncatedPrefixOfFull,
+  isValidCacheEntry,
   preservesFullTranslation,
 } from '../shared/cache.ts';
 import type { SourceFingerprint, TranslationCacheEntry, TranslationCacheStore } from '../shared/cache.ts';
@@ -285,7 +289,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   function readMemoryCache(tweetId: string, source: SourceFingerprint): TranslationCacheEntry | null {
     const entry = memoryCache.get(tweetId);
     if (!entry) return null;
-    if (canUseCachedEntry(entry, source)) return entry;
+    if (!isEntryExpired(entry, nowFn(), cacheTtlMs)) {
+      if (isSourceCompatible(entry, source)) return entry;
+      if (entry.tier === 'llm' && isTruncatedPrefixOfFull(entry, source)) return null;
+    }
 
     memoryCache.delete(tweetId);
     return null;
@@ -514,7 +521,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     scheduleFrame(() => {
       if (pending.cancelled || !isCurrentRun(generation)) return;
       for (const textEl of targets) {
-        if (!textEl.isConnected) continue;
+        if (!textEl.isConnected) {
+          clearLlmInlineStatus(textEl, tweetId);
+          continue;
+        }
         if (matchesTweetSource(tweetId, textEl, source)) {
           update(textEl);
         } else if (textEl.nextElementSibling?.querySelector('[data-xat-llm-status="loading"]')) {
@@ -599,7 +609,11 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         translatedEntry = record;
         if (provider !== 'chrome-offline' || isSourceCurrent()) {
           translatedEntry = setMemoryCache(record);
-          void persistentCache?.set(entry).catch((err) => warnCacheFailure(tweetId, 'set', err));
+          void persistentCache?.set(entry).then((status) => {
+            if (status === 'skipped_llm_priority' && memoryCache.get(tweetId) === record) {
+              memoryCache.delete(tweetId);
+            }
+          }).catch((err) => warnCacheFailure(tweetId, 'set', err));
         }
       } else if (result.error.code !== 'CANCELLED') {
         const context: Record<string, unknown> = { tweetId, code: result.error.code };
@@ -773,9 +787,13 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (keepCurrentState && !hasPendingLlm) return;
     const sibling = textEl.nextElementSibling;
     const targets = pendingTargets.get(tweetId);
+    let state: string | null = null;
     let mounted: TranslationCacheEntry | undefined;
     if (sibling?.getAttribute('data-xat-root') === tweetId) {
-      const state = sibling.getAttribute('data-xat-state');
+      state = sibling.getAttribute('data-xat-state');
+      if (!hasPendingLlm && sibling.querySelector('[data-xat-llm-status="loading"]')) {
+        clearLlmInlineStatus(textEl, tweetId);
+      }
       if (state === 'translated') {
         mounted = mountedCacheMeta.get(textEl);
         keepCurrentState ||= !mounted;
@@ -786,10 +804,19 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         keepCurrentState ||= state !== 'loading' || targets?.has(textEl) === true;
       }
     }
-    if (keepCurrentState && !hasPendingLlm) return;
+    const canUpgradeFailed = !hasPendingLlm && state === 'failed';
+    if (keepCurrentState && !hasPendingLlm && !canUpgradeFailed) return;
 
     const source = fingerprintSource(textEl, isTruncated);
-    if (attachPendingLlmTarget(tweetId, article, textEl, source) || keepCurrentState) return;
+    if (attachPendingLlmTarget(tweetId, article, textEl, source)) return;
+    if (!hasPendingLlm && (canUpgradeFailed || mounted?.tier === 'free')) {
+      const cached = readMemoryCache(tweetId, source);
+      if (cached?.tier === 'llm') {
+        mountCacheHit(tweetId, article, textEl, cached);
+        return;
+      }
+    }
+    if (keepCurrentState) return;
     if (mounted) {
       if (canUseCachedEntry(mounted, source)) return;
       mountedCacheMeta.delete(textEl);
@@ -880,10 +907,11 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const { tweetId, targets } = item;
     let lookup: CacheLookup | undefined;
     for (const { textEl } of targets) {
-      if (pendingMountFrames.has(textEl) || hasSettledRoot(tweetId, textEl)) continue;
       const target = getLiveLookupTarget(tweetId, textEl);
       if (!target) continue;
       const { article, source } = target;
+      if (attachPendingLlmTarget(tweetId, article, textEl, source)) continue;
+      if (pendingMountFrames.has(textEl) || hasSettledRoot(tweetId, textEl)) continue;
       const cached = readMemoryCache(tweetId, source);
       if (cached) {
         mountCacheHit(tweetId, article, textEl, cached);
@@ -1199,6 +1227,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     addStorageChangeListener((changes, areaName) => {
       if (areaName !== 'local') {
         return;
+      }
+      for (const [key, change] of Object.entries(changes)) {
+        if (!isCacheKey(key)) continue;
+        const entry = change?.newValue;
+        if (isValidCacheEntry(entry, key.slice(CACHE_KEY_PREFIX.length)) &&
+            entry.tier === 'llm' && !isEntryExpired(entry, nowFn(), cacheTtlMs)) {
+          setMemoryCache(entry);
+        }
       }
       const batchSize = changes[STORAGE_KEYS.BATCH_SIZE]?.newValue;
       if (typeof batchSize === 'number' && parseBatchSize(batchSize) !== null) {

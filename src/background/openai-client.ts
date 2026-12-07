@@ -23,6 +23,7 @@ export interface OpenAIChatCompletionRequest {
   config: OpenAIConfig;
   messages: ReadonlyArray<OpenAIChatMessage>;
   timeoutMs?: number;
+  rejectTruncated?: boolean;
   signal?: AbortSignal;
   fetchFn?: typeof fetch;
   warn?: (message: string, context: Record<string, unknown>) => void;
@@ -109,10 +110,11 @@ function parseJsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
-function extractAssistantContent(parsed: Record<string, unknown>): string | null {
+function extractAssistantContent(parsed: Record<string, unknown>, rejectTruncated?: boolean): string | null {
   if (!Array.isArray(parsed.choices) || parsed.choices.length === 0) return null;
   const firstChoice: unknown = parsed.choices[0];
   if (!isJsonObject(firstChoice) || !isJsonObject(firstChoice.message)) return null;
+  if (rejectTruncated === true && firstChoice.finish_reason === 'length') return null;
   const { content } = firstChoice.message;
   if (typeof content === 'string') return content.trim().length > 0 ? content : null;
   if (!Array.isArray(content)) return null;
@@ -229,7 +231,7 @@ async function requestChatCompletion(options: OpenAIChatCompletionRequest): Prom
     if (parsed === null || (parsed.error != null && parsed.error !== false)) {
       return fail('OPENAI_INVALID_RESPONSE', status);
     }
-    const content = extractAssistantContent(parsed);
+    const content = extractAssistantContent(parsed, options.rejectTruncated);
     if (content === null) return fail('OPENAI_INVALID_RESPONSE', status);
     return openAIOkResult({ content, httpStatus: status, config: validated.config });
   } catch (error) {
@@ -277,6 +279,7 @@ export async function translateWithOpenAI(
     ...deps,
     config,
     timeoutMs: deps?.timeoutMs ?? OPENAI_TRANSLATE_TIMEOUT_MS,
+    rejectTruncated: true,
     messages: [
       { role: 'system', content: OPENAI_TRANSLATE_SYSTEM_PROMPT },
       { role: 'user', content: encodedText },

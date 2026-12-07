@@ -431,7 +431,13 @@ export async function handleMessage(
         code: 'OPENAI_CANCELLED', message: formatOpenAIErrorMessage('OPENAI_CANCELLED'),
       });
       try {
-        const stored = await readOpenAIConfig(storageArea);
+        const area = storageArea ?? getDefaultOpenAIStorageArea();
+        const pendingWrite = area ? storageWriteTails.get(area) : undefined;
+        if (pendingWrite) {
+          await pendingWrite;
+          if (controller.signal.aborted) return cancelledResponse();
+        }
+        const stored = await readOpenAIConfig(area);
         if (controller.signal.aborted) return cancelledResponse();
         const validated = validateOpenAIConfigForTest(stored);
         if (!validated.ok) {

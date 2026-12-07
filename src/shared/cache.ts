@@ -163,6 +163,12 @@ export function isSourceCompatible(entry: TranslationCacheEntry, current: Source
   return Array.from(shortPreview).length >= 20 && fullPreview.startsWith(shortPreview);
 }
 
+export function isTruncatedPrefixOfFull(entry: TranslationCacheEntry, current: SourceFingerprint): boolean {
+  return entry.sourceTruncated && !current.sourceTruncated &&
+    Array.from(entry.sourcePreview).length >= 20 &&
+    current.sourcePreview.startsWith(entry.sourcePreview);
+}
+
 export function preservesFullTranslation(
   existing: TranslationCacheEntry,
   incoming: Pick<TranslationCacheEntry, 'provider' | 'sourceTruncated'>,
@@ -266,11 +272,14 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
     for (const [key, { tweetId, source }] of byKey) {
       if (!Object.hasOwn(stored, key)) continue;
       const entry = stored[key];
-      if (isValidCacheEntry(entry, tweetId) && !isEntryExpired(entry, nowMs, ttlMs) && isSourceCompatible(entry, source)) {
-        hits.set(tweetId, entry);
-      } else {
-        staleCandidates.push({ key, observed: entry });
+      if (isValidCacheEntry(entry, tweetId) && !isEntryExpired(entry, nowMs, ttlMs)) {
+        if (isSourceCompatible(entry, source)) {
+          hits.set(tweetId, entry);
+          continue;
+        }
+        if (entry.tier === 'llm' && isTruncatedPrefixOfFull(entry, source)) continue;
       }
+      staleCandidates.push({ key, observed: entry });
     }
     if (staleCandidates.length === 0) return hits;
 
@@ -287,7 +296,8 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
           confirmedStale.push(key);
         } else if (isSourceCompatible(current, source)) {
           hits.set(tweetId, current);
-        } else if (isValidCacheEntry(observed, tweetId) &&
+        } else if ((current.tier !== 'llm' || !isTruncatedPrefixOfFull(current, source)) &&
+          isValidCacheEntry(observed, tweetId) &&
           observed.updatedAt === current.updatedAt &&
           observed.createdAt === current.createdAt &&
           observed.sourceHash === current.sourceHash &&
