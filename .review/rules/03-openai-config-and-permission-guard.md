@@ -47,7 +47,7 @@ trigger_paths: ["manifest.json", "src/shared/storage.ts", "src/shared/errors.ts"
 - `tests/t2-3-ui.test.ts` 比较 `popup.css` 与 `SETTINGS_PANEL_CSS` 前将 `\r\n` 统一为 `\n` 属适配 Windows `core.autocrlf=true` 检出差异，不视为放宽内容一致断言。
 - `testing === true` 期间临时禁用第 4 块 3 个输入框属防探活期并发写覆写保护，不视为违反“总开关关闭时仍可编辑”。
 - `T3-1` 阶段不包含推文旁「大模型重翻」按钮、折叠帖原地自动展开或 X Article 长文双按钮，不按“遗漏功能”报错。
-- 当较早到达的 `TEST_OPENAI_CONNECTION` 在等待权限或网络探活期间，已有更新到达的 `SET_OPENAI_CONFIG` 或 `TEST_OPENAI_CONNECTION` 成功落盘时，后台按到达序号跳过旧配置的覆盖写入（返回 `openaiTest.configSaved: false` 或 `openaiError.configSuperseded: true`）属刻意防旧值覆盖新值保护，不按“探活成功/降级前未落盘”报错。
+- 当较早到达的 `TEST_OPENAI_CONNECTION` 在等待权限、网络探活或排队落盘期间，已有更新到达的 `SET_OPENAI_CONFIG` 或 `TEST_OPENAI_CONNECTION` 成功落盘时，后台按到达序号跳过旧配置的覆盖写入（返回 `openaiTest.configSaved: false` 或 `openaiError.configSuperseded: true`）属刻意防旧值覆盖新值保护，不按“探活成功/降级前未落盘”报错。
 
 ## 严重级别
 - `high`：将全网权限放入 `host_permissions`；在内容脚本/面板直连外部大模型地址；未设 `redirect: 'error'` 导致跨源跳转泄露密钥；日志/错误返回/UI/小窗 URL/成功回包暴露明文 `apiKey`、`Authorization` 或原始响应体；`baseUrl` 放行非回环明文 `http:`、缺 `//` 协议、含 `*` 通配符主机名、尾随点主机名、内嵌凭据、控制字符、`?`/`#` 或 IPv6 方括号，或 `toHostPermissionOrigin` 保留端口号；`apiKey` 放行 `\r`/`\n`/控制字符或非 ISO-8859-1；`model` 仅含空白/控制字符绕过缺项检查并发起 `fetch`；`STORAGE_KEYS.OPENAI_CONFIG` 误以 `xat_cache:` 开头导致被缓存清理误删；`permissions.request` 前存在 `await` 破坏 `user gesture`；权限被拒、非 `user gesture` 异常或缺项时仍发起 `fetch`；`modal` 遇 `user gesture` 异常未先 `contains` 回查即误弹小窗，或未先落盘配置即弹小窗；将 `fetch`/`permissions.request` 放进 `runStorageWriteInOrder` 阻塞存储写链；非法 `baseUrl`/`apiKey` 覆盖旧有效配置；并发保存缺少串行写链或单调序号保护导致旧合法配置后落盘覆盖新值；显式 `{ ok: false }` 仍回退直写本地存储；HTTP `200` HTML/空或纯空白 `content`/顶层 `{ error }` 误报连接成功。

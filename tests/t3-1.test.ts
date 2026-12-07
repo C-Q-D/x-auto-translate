@@ -2074,6 +2074,8 @@ test('probe success with configSaved:false displays kept-newer feedback and imme
     model: 'newer-model',
   };
   let stored = { ...initialConfig };
+  let getConfigCalls = 0;
+  const blockedReloadGate = held<ExtensionResponse>();
   const savedPayloads: unknown[] = [];
   const probeGate = held<ExtensionResponse>();
   let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
@@ -2092,7 +2094,12 @@ test('probe success with configSaved:false displays kept-newer feedback and imme
     sendMessage(message) {
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: stored });
+      if (message.type === 'GET_OPENAI_CONFIG') {
+        getConfigCalls += 1;
+        return getConfigCalls === 1
+          ? Promise.resolve({ ok: true, openaiConfig: stored })
+          : blockedReloadGate.promise;
+      }
       if (message.type === 'TEST_OPENAI_CONNECTION') return probeGate.promise;
       if (message.type === 'SET_OPENAI_CONFIG') {
         savedPayloads.push(message.config);
@@ -2131,6 +2138,7 @@ test('probe success with configSaved:false displays kept-newer feedback and imme
   await settle();
   await settle();
 
+  assert.equal(getConfigCalls, 1, 'stashed storage.onChanged sync must not wait on or trigger GET_OPENAI_CONFIG');
   assert.equal(els.feedback.textContent, '连接成功（检测到期间有更新的配置，已保留最新配置）');
   assert.equal(els.feedback.classList.contains('is-success'), true);
   assert.equal(els.feedback.classList.contains('is-error'), false);
@@ -2530,13 +2538,15 @@ test('partial edit before initial load still dispatches merged SET_OPENAI_CONFIG
   assert.deepEqual(fallbackWrites, [{ ...config, model: 'closed-during-load' }]);
 });
 
-test('non-silent blur save failure preserves unsaved draft and error feedback across close and reopen (2B-G12/G19)', async () => {
+test('non-silent blur save failure preserves unsaved draft and error feedback across close before reject and reopen (2B-G12/G19/G14)', async () => {
   const { parseHTML, createSettingsModal } = await loadUiModules();
   const parsed = parseHTML('<!doctype html><html><body></body></html>');
   const doc = parsed.document as unknown as Document;
   const DomEvent = parsed.Event as unknown as typeof Event;
 
   let mountedRoot: ParentNode | null = null;
+  const saveGate = held<ExtensionResponse>();
+  let saveCalls = 0;
   const modal = createSettingsModal(createUiOfflineStub(), {
     doc,
     win: {},
@@ -2548,7 +2558,10 @@ test('non-silent blur save failure preserves unsaved draft and error feedback ac
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
       if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
-      if (message.type === 'SET_OPENAI_CONFIG') return Promise.resolve({ ok: false, error: 'IOError' });
+      if (message.type === 'SET_OPENAI_CONFIG') {
+        saveCalls += 1;
+        return saveCalls === 1 ? saveGate.promise : Promise.resolve({ ok: false, error: 'IOError' });
+      }
       return Promise.resolve(null);
     },
   });
@@ -2558,14 +2571,19 @@ test('non-silent blur save failure preserves unsaved draft and error feedback ac
   assert.ok(mountedRoot);
   const els = getUiOpenAIElements(mountedRoot);
 
+  // Start non-silent blur save, then close modal BEFORE it rejects (onPanelHide skips duplicate write because dirty=false).
   uiEmitInput(DomEvent, els.modelInput, 'blur-failed-draft');
   uiEmitBlur(DomEvent, els.modelInput);
-  await settle();
-  assert.equal(els.feedback.textContent, '配置保存失败，请稍后重试');
-  assert.equal(els.feedback.classList.contains('is-error'), true);
+  assert.equal(saveCalls, 1);
 
   modal.close();
+  assert.equal(saveCalls, 1);
+
+  // Now the in-flight non-silent blur save rejects after the modal has already closed.
+  saveGate.reject(new Error('IOError'));
   await settle();
+
+  // Reopening modal must still preserve the unsaved draft and show the failure banner.
   modal.open();
   await settle();
   assert.equal(els.modelInput.value, 'blur-failed-draft');
@@ -2749,4 +2767,382 @@ test('focus refresh preserves aria-invalid="true" on still-empty missing require
   assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'false');
   assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
   winTarget.dispatchEvent(new Event('pagehide'));
+});
+
+test('editing only baseUrl before initial load preserves stored apiKey without wiping it to empty (G02)', async () => {
+  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const DomEvent = parsed.Event as unknown as typeof Event;
+
+  const loadGate = held<ExtensionResponse>();
+  const saved: unknown[] = [];
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    openaiSaveDebounceMs: 500,
+    sendMessage(message) {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_OPENAI_CONFIG') return loadGate.promise;
+      if (message.type === 'SET_OPENAI_CONFIG') {
+        saved.push(message.config);
+        return Promise.resolve({ ok: true, openaiConfig: message.config });
+      }
+      return Promise.resolve(null);
+    },
+  });
+
+  const els = getUiOpenAIElements(doc);
+  uiEmitInput(DomEvent, els.baseUrlInput, 'https://proxy.example/v1/');
+  uiEmitBlur(DomEvent, els.baseUrlInput);
+  assert.deepEqual(saved, []);
+
+  loadGate.resolve({ ok: true, openaiConfig: config });
+  await settle();
+  await settle();
+  assert.deepEqual(saved, [
+    {
+      baseUrl: 'https://proxy.example/v1',
+      apiKey: config.apiKey,
+      model: config.model,
+    },
+  ]);
+  handle.dispose();
+});
+
+test('reverting baseUrl back to original after cross-window apiKey rotation syncs rotated apiKey into input (G01/G03/G05)', async () => {
+  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const DomEvent = parsed.Event as unknown as typeof Event;
+
+  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
+  const saved: unknown[] = [];
+  const testedConfigs: unknown[] = [];
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    openaiSaveDebounceMs: 500,
+    requestHostPermissionFn: async () => true,
+    addStorageChangeListener(fn) {
+      storageListener = fn;
+    },
+    removeStorageChangeListener() {
+      storageListener = null;
+    },
+    sendMessage(message) {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
+      if (message.type === 'SET_OPENAI_CONFIG') {
+        saved.push(message.config);
+        return Promise.resolve({ ok: true, openaiConfig: message.config });
+      }
+      if (message.type === 'TEST_OPENAI_CONNECTION') {
+        testedConfigs.push(message.config);
+        return Promise.resolve({
+          ok: true,
+          openaiTest: { connected: true, baseUrl: message.config.baseUrl, model: message.config.model },
+        });
+      }
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+  assert.ok(storageListener);
+
+  const els = getUiOpenAIElements(doc);
+  uiEmitInput(DomEvent, els.baseUrlInput, 'https://temp-other.example/v1');
+
+  // Another window rotates apiKey on the same baseUrl -> deferred while baseUrl is edited.
+  const rotated = { ...config, apiKey: 'ROTATED_SAME_HOST_KEY' };
+  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
+    { [configKey]: { newValue: rotated } },
+    'local',
+  );
+  assert.equal(els.apiKeyInput.value, config.apiKey);
+
+  // User reverts baseUrl back to original and blurs -> no-diff early exit must sync rotated apiKey into input.
+  uiEmitInput(DomEvent, els.baseUrlInput, config.baseUrl);
+  uiEmitBlur(DomEvent, els.baseUrlInput);
+  await settle();
+  assert.deepEqual(saved, []);
+  assert.equal(els.apiKeyInput.value, 'ROTATED_SAME_HOST_KEY');
+
+  // Clicking test now sends the rotated key, not the stale one.
+  els.testBtn.click();
+  await settle();
+  await settle();
+  assert.deepEqual(testedConfigs, [rotated]);
+  handle.dispose();
+});
+
+test('invalid local apiKey after cross-window provider switch falls back both baseUrl and apiKey together (G04/G11)', async () => {
+  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const DomEvent = parsed.Event as unknown as typeof Event;
+
+  const { area, data } = createStorage({
+    [STORAGE_KEYS.ENABLED]: true,
+    [STORAGE_KEYS.BATCH_SIZE]: 20,
+    [configKey]: config,
+  });
+  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    openaiSaveDebounceMs: 500,
+    sendMessage: (message) => handleMessage(message, area),
+    addStorageChangeListener(fn) {
+      storageListener = fn;
+    },
+    removeStorageChangeListener() {
+      storageListener = null;
+    },
+  });
+  await settle();
+  assert.ok(storageListener);
+
+  const els = getUiOpenAIElements(doc);
+  uiEmitInput(DomEvent, els.apiKeyInput, 'invalid-key\r\n');
+  assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
+
+  const switchedProvider = {
+    baseUrl: 'https://provider-b.example/v1',
+    apiKey: 'PROVIDER_B_KEY',
+    model: config.model,
+  };
+  await area.set({ [configKey]: switchedProvider });
+  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
+    { [configKey]: { newValue: switchedProvider } },
+    'local',
+  );
+  // Anti-mixing: old baseUrl input stays untouched while apiKey is being edited.
+  assert.equal(els.baseUrlInput.value, config.baseUrl);
+
+  // Editing model & flushing must fall back BOTH baseUrl and apiKey to provider B (never mix old baseUrl with PROVIDER_B_KEY).
+  uiEmitInput(DomEvent, els.modelInput, 'provider-b-model');
+  uiEmitBlur(DomEvent, els.modelInput);
+  await settle();
+  assert.deepEqual(data[configKey], {
+    baseUrl: 'https://provider-b.example/v1',
+    apiKey: 'PROVIDER_B_KEY',
+    model: 'provider-b-model',
+  });
+  handle.dispose();
+});
+
+test('deduplicating an invalid baseUrl edit during an in-flight valid save does not clear baseUrlDraftEdited (G06/G07)', async () => {
+  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const DomEvent = parsed.Event as unknown as typeof Event;
+
+  const saveGate = held<ExtensionResponse>();
+  let saveCalls = 0;
+  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    openaiSaveDebounceMs: 500,
+    addStorageChangeListener(fn) {
+      storageListener = fn;
+    },
+    removeStorageChangeListener() {
+      storageListener = null;
+    },
+    sendMessage(message) {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
+      if (message.type === 'SET_OPENAI_CONFIG') {
+        saveCalls += 1;
+        return saveGate.promise;
+      }
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+  assert.ok(storageListener);
+
+  const els = getUiOpenAIElements(doc);
+  // Start valid save for new baseUrl.
+  uiEmitInput(DomEvent, els.baseUrlInput, 'https://inflight.example/v1');
+  uiEmitBlur(DomEvent, els.baseUrlInput);
+  assert.equal(saveCalls, 1);
+
+  // While save is in flight, corrupt baseUrl and blur -> payload matches lastDispatched and deduplicates.
+  uiEmitInput(DomEvent, els.baseUrlInput, 'http://broken.example/v1');
+  uiEmitBlur(DomEvent, els.baseUrlInput);
+  assert.equal(saveCalls, 1);
+
+  // In-flight valid save completes -> baseUrlDraftEdited must stay true because baseUrl is currently invalid.
+  saveGate.resolve({ ok: true, openaiConfig: { ...config, baseUrl: 'https://inflight.example/v1' } });
+  await settle();
+  assert.equal(els.baseUrlInput.value, 'http://broken.example/v1');
+  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'true');
+
+  // Subsequent storage.onChanged must NOT overwrite the user's invalid baseUrlInput draft.
+  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
+    { [configKey]: { newValue: { ...config, baseUrl: 'https://remote-later.example/v1', apiKey: 'REMOTE_KEY' } } },
+    'local',
+  );
+  assert.equal(els.baseUrlInput.value, 'http://broken.example/v1');
+  assert.equal(els.apiKeyInput.value, config.apiKey);
+  handle.dispose();
+});
+
+test('configSaved:false without stashedStorage suspends fast model edit until fallback reload merges newer baseline (G09)', async () => {
+  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const DomEvent = parsed.Event as unknown as typeof Event;
+
+  const reloadGate = held<ExtensionResponse>();
+  let getCount = 0;
+  const saved: unknown[] = [];
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    openaiSaveDebounceMs: 500,
+    requestHostPermissionFn: async () => true,
+    sendMessage(message) {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_OPENAI_CONFIG') {
+        getCount += 1;
+        return getCount === 1 ? Promise.resolve({ ok: true, openaiConfig: config }) : reloadGate.promise;
+      }
+      if (message.type === 'TEST_OPENAI_CONNECTION') {
+        return Promise.resolve({
+          ok: true,
+          openaiTest: { connected: true, baseUrl: config.baseUrl, model: config.model, configSaved: false },
+        });
+      }
+      if (message.type === 'SET_OPENAI_CONFIG') {
+        saved.push(message.config);
+        return Promise.resolve({ ok: true, openaiConfig: message.config });
+      }
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+
+  const els = getUiOpenAIElements(doc);
+  els.testBtn.click();
+  await settle();
+  await settle();
+  assert.equal(getCount, 2);
+
+  // User edits model and blurs BEFORE fallback reload resolves -> must wait rather than flushing stale baseline.
+  uiEmitInput(DomEvent, els.modelInput, 'fast-edit-model');
+  uiEmitBlur(DomEvent, els.modelInput);
+  assert.deepEqual(saved, []);
+
+  const newer = {
+    baseUrl: 'https://fresh-reload.example/v1',
+    apiKey: 'FRESH_RELOAD_KEY',
+    model: 'fresh-reload-model',
+  };
+  reloadGate.resolve({ ok: true, openaiConfig: newer });
+  await settle();
+  await settle();
+
+  assert.equal(els.baseUrlInput.value, newer.baseUrl);
+  assert.equal(els.apiKeyInput.value, newer.apiKey);
+  assert.equal(els.modelInput.value, 'fast-edit-model');
+  assert.deepEqual(saved, [
+    {
+      baseUrl: newer.baseUrl,
+      apiKey: newer.apiKey,
+      model: 'fast-edit-model',
+    },
+  ]);
+  handle.dispose();
+});
+
+test('probe failure after cross-window storage update keeps displayed inputs intact and skips silent overwrite (G10)', async () => {
+  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const DomEvent = parsed.Event as unknown as typeof Event;
+
+  const probeGate = held<ExtensionResponse>();
+  const saved: unknown[] = [];
+  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    openaiSaveDebounceMs: 500,
+    requestHostPermissionFn: async () => true,
+    addStorageChangeListener(fn) {
+      storageListener = fn;
+    },
+    removeStorageChangeListener() {
+      storageListener = null;
+    },
+    sendMessage(message) {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
+      if (message.type === 'TEST_OPENAI_CONNECTION') return probeGate.promise;
+      if (message.type === 'SET_OPENAI_CONFIG') {
+        saved.push(message.config);
+        return Promise.resolve({ ok: true, openaiConfig: message.config });
+      }
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+  assert.ok(storageListener);
+
+  const els = getUiOpenAIElements(doc);
+  uiEmitInput(DomEvent, els.modelInput, 'old-failing-model');
+  els.testBtn.click();
+  await settle();
+
+  // Another window saves a valid rotated config while the old probe is running.
+  const remoteNew = {
+    baseUrl: 'https://valid-remote.example/v1',
+    apiKey: 'VALID_REMOTE_KEY',
+    model: 'valid-remote-model',
+  };
+  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
+    { [configKey]: { newValue: remoteNew } },
+    'local',
+  );
+
+  // Old probe fails with 401 -> must NOT swap remoteNew's key under old 401 error, and must NOT silently flush old draft.
+  probeGate.resolve({
+    ok: false,
+    error: 'OPENAI_AUTH_FAILED',
+    openaiError: {
+      code: 'OPENAI_AUTH_FAILED',
+      httpStatus: 401,
+      message: '鉴权失败（密钥无效或无权限），请检查 API Key',
+    },
+  });
+  await settle();
+  await settle();
+
+  assert.equal(els.feedback.classList.contains('is-error'), true);
+  assert.match(els.feedback.textContent ?? '', /鉴权失败/u);
+  assert.equal(els.baseUrlInput.value, config.baseUrl);
+  assert.equal(els.apiKeyInput.value, config.apiKey);
+  assert.equal(els.modelInput.value, 'old-failing-model');
+  assert.deepEqual(saved, []);
+
+  // Memory baseline WAS updated to remoteNew: a subsequent explicit model blur preserves remoteNew's baseUrl/apiKey.
+  uiEmitBlur(DomEvent, els.modelInput);
+  await settle();
+  assert.deepEqual(saved, [
+    {
+      baseUrl: remoteNew.baseUrl,
+      apiKey: remoteNew.apiKey,
+      model: 'old-failing-model',
+    },
+  ]);
+  handle.dispose();
 });

@@ -506,11 +506,15 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     }
   };
 
-  const syncBaselineFromStorage = (stored: OpenAIConfig): void => {
+  const updateMemoryBaseline = (stored: OpenAIConfig): void => {
     lastValidBaseUrl = stored.baseUrl;
     lastValidApiKey = stored.apiKey;
     lastValidModel = stored.model;
     hasCommittedBaseline = true;
+  };
+
+  const syncBaselineFromStorage = (stored: OpenAIConfig): void => {
+    updateMemoryBaseline(stored);
 
     if (disposed) {
       return;
@@ -532,6 +536,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
         ? baseCheck.normalized
         : !draft.baseUrlEdited &&
             draft.apiKeyEdited &&
+            keyCheck.ok &&
             baseCheck.ok &&
             baseCheck.normalized !== '' &&
             baseCheck.normalized !== fallbackBase.baseUrl
@@ -544,7 +549,8 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
             draft.baseUrlEdited &&
             baseCheck.ok &&
             baseCheck.normalized !== fallbackBase.baseUrl &&
-            keyCheck.ok
+            keyCheck.ok &&
+            keyCheck.normalized !== ''
           ? keyCheck.normalized
           : fallbackBase.apiKey;
     const model = draft.modelEdited ? draft.model.trim() : fallbackBase.model;
@@ -607,6 +613,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
         if (baseCheck.ok) baseUrlDraftEdited = false;
         if (keyCheck.ok) apiKeyDraftEdited = false;
         modelDraftEdited = false;
+        syncBaselineFromStorage(getLastValidConfig());
         return Promise.resolve();
       }
       if (!hasCommittedBaseline && !hasValidEditedField) {
@@ -614,7 +621,9 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
         return Promise.resolve();
       }
     } else if (lastDispatched && configsEqual(payload, lastDispatched)) {
-      lastDispatchedDraftSeq = draftSeq;
+      if (baseCheck.ok && keyCheck.ok) {
+        lastDispatchedDraftSeq = draftSeq;
+      }
       dirty = false;
       return Promise.resolve();
     } else if (!hasValidEditedField) {
@@ -681,8 +690,8 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
             lastDispatched = null;
           }
           if (matchesCurrentDraft) {
-            if (flushedBaseUrlValid) baseUrlDraftEdited = false;
-            if (flushedApiKeyValid) apiKeyDraftEdited = false;
+            if (flushedBaseUrlValid && !baseUrlSyntaxInvalid) baseUrlDraftEdited = false;
+            if (flushedApiKeyValid && !apiKeySyntaxInvalid) apiKeyDraftEdited = false;
             modelDraftEdited = false;
           }
         }
@@ -825,6 +834,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     if (stashedStorage !== null) {
       syncBaselineFromStorage(stashedStorage);
     } else if (!disposed) {
+      hasCommittedBaseline = false;
       void load({ preserveDraft: true });
     }
   };
@@ -935,7 +945,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       } else {
         dirty = true;
         if (stashedStorage !== null && pendingWriteCount === 0) {
-          syncBaselineFromStorage(stashedStorage);
+          updateMemoryBaseline(stashedStorage);
         }
       }
       if (!disposed) {
@@ -945,7 +955,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     }
 
     if (stashedStorage !== null && pendingWriteCount === 0) {
-      syncBaselineFromStorage(stashedStorage);
+      updateMemoryBaseline(stashedStorage);
     }
 
     if (!disposed) {
@@ -963,7 +973,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       }
     }
 
-    if (dirty && !disposed) {
+    if (dirty && !disposed && stashedStorage === null) {
       void flush({ silent: true });
     }
   };
@@ -1088,7 +1098,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           const stashedStorage = latestStorageDuringTest;
           latestStorageDuringTest = null;
           if (stashedStorage !== null && pendingWriteCount === 0) {
-            syncBaselineFromStorage(stashedStorage);
+            updateMemoryBaseline(stashedStorage);
           }
           if (!disposed) {
             setInputsDisabled(false);
@@ -1096,7 +1106,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
             testBtn.setAttribute('aria-busy', 'false');
             setFeedback(formatOpenAIErrorMessage('OPENAI_PERMISSION_DENIED'), 'error');
           }
-          if (dirty && !disposed) {
+          if (dirty && !disposed && stashedStorage === null) {
             void flush({ silent: true });
           }
           return;
