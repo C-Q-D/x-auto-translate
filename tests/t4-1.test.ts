@@ -150,6 +150,10 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function settle(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 function harness(t: TestContext, deps: Pick<ContentControllerDeps,
   'persistentCache' | 'expandTimeoutMs' | 'initialBatchSize' | 'translate' | 'sendMessage'> = {}) {
   const { document } = parseHTML('<!doctype html><html><body></body></html>');
@@ -237,12 +241,17 @@ function harness(t: TestContext, deps: Pick<ContentControllerDeps,
       assert.ok(observer, 'Expected a live expansion observer');
       observer.deliver();
     },
+    scan() {
+      const observer = observers.find((record) => record.target === doc.body && record.active);
+      assert.ok(observer);
+      observer.deliver();
+    },
     publish(entry: TranslationCacheEntry) {
       assert.ok(changeStorage, 'Bootstrap must register the storage listener');
       changeStorage({ [makeCacheKey(entry.tweetId)]: { newValue: entry } }, 'local');
     },
     async render() {
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await settle();
       while (frames.length > 0) for (const frame of frames.splice(0)) frame();
     },
   };
@@ -370,6 +379,17 @@ const refusedMarkers: Array<[string, ChangeMarker]> = [
   ['formaction on button', attr('formaction')],
   ['anchor ancestor', linkAncestor('href')],
   ['role-link ancestor', linkAncestor('role')],
+  ['article with link role', (button) => {
+    find(button.ownerDocument, articleSelector).setAttribute('role', 'link');
+    return button;
+  }],
+  ['anchor wrapping the article', (button) => {
+    const article = find(button.ownerDocument, articleSelector);
+    const link = linkElement(button, 'href');
+    article.replaceWith(link);
+    link.append(article);
+    return button;
+  }],
   ['anchor descendant', linkDescendant('href')],
   ['role-link descendant', linkDescendant('role')],
   ['submit type', attr('type', 'submit')],
@@ -709,7 +729,7 @@ test('an admitted expansion waits for non-empty outer text and synchronously use
   assert.equal(timers.active.size, 0);
 });
 
-for (const view of ['translation', 'original', 'replacement with new LLM cache'] as const) {
+for (const view of ['translation', 'original', 'original after replacement', 'replacement with new LLM cache'] as const) {
   test(`an immediate cache hit expands in the background and preserves the ${view} view`, async (t) => {
     const timers = createTimerHarness(t);
     const cache = createCache();
@@ -719,7 +739,8 @@ for (const view of ['translation', 'original', 'replacement with new LLM cache']
     const original = candidate(article).textEl;
     const reference = article.cloneNode(true) as HTMLElement;
     expand(reference);
-    const replacement = view === 'replacement with new LLM cache';
+    const showingOriginal = view.startsWith('original');
+    const replacement = view.includes('replacement');
     cache.seed(entryFor(view === 'translation' ? article : reference, 'x-native'));
     const clicks = clickMore(article, () => assertRoot(article));
     h.controller.start();
@@ -731,8 +752,8 @@ for (const view of ['translation', 'original', 'replacement with new LLM cache']
     const initialRoot = assertRoot(article);
     assert.equal(initialRoot.getAttribute('data-xat-tier'), 'free');
     assert.equal(initialRoot.querySelector('a[href]'), null);
-    if (view === 'original') find<HTMLButtonElement>(initialRoot, '[data-xat-toggle]').click();
-    if (replacement) h.publish(entryFor(reference, 'openai', '跨页保存的大模型全文译文'));
+    if (showingOriginal) find<HTMLButtonElement>(initialRoot, '[data-xat-toggle]').click();
+    if (view === 'replacement with new LLM cache') h.publish(entryFor(reference, 'openai', '跨页保存的大模型全文译文'));
 
     const newText = expand(article, replacement);
     const readsBefore = cache.reads.length;
@@ -745,19 +766,23 @@ for (const view of ['translation', 'original', 'replacement with new LLM cache']
     assert.equal(cache.reads.length, readsBefore);
     assert.deepEqual(h.calls, []);
     assert.equal(h.controller.getState().currentBatchUsed, 0);
-    if (view === 'original') {
-      assert.equal(root, initialRoot);
+    assert.notEqual(root, initialRoot);
+    assert.equal(newText.nextElementSibling, root);
+    assertTailLinks(root);
+    if (replacement) assert.equal(original.isConnected, false);
+    if (showingOriginal) {
+      const toggle = find<HTMLButtonElement>(root, '[data-xat-toggle]');
       assert.equal(newText.style.display, '');
       assert.equal(find(root, '[data-xat-body]').style.display, 'none');
-      assert.equal(find(root, '[data-xat-toggle]').textContent, '看译文');
+      assert.equal(toggle.textContent, '看译文');
       assertTailLinks(newText);
-    } else {
-      assert.notEqual(root, initialRoot);
-      assert.equal(newText.nextElementSibling, root);
+      toggle.click();
       assert.equal(newText.style.display, 'none');
+      assert.equal(find(root, '[data-xat-body]').style.display, '');
       assertTailLinks(root);
+    } else {
+      assert.equal(newText.style.display, 'none');
       if (replacement) {
-        assert.equal(original.isConnected, false);
         assert.equal(root.getAttribute('data-xat-tier'), 'llm');
         assert.match(root.textContent ?? '', /跨页保存的大模型全文译文/);
       }
@@ -876,6 +901,7 @@ for (const action of ['root replacement', 'enqueue on another article', 'manual 
       if (action === 'enqueue on another article') changedArticle = h.append(fixtureId, false);
       find(candidate(changedArticle).textEl, 'span').textContent = 'An unrelated edit invalidates the old cache.';
       h.controller.handleArticleVisible(changedArticle);
+      if (action === 'root replacement') assert.equal(observer.active, false);
       assert.equal(oldRoot.isConnected, action === 'enqueue on another article');
     }
     await h.render();
@@ -985,3 +1011,371 @@ for (const action of ['stop', 'SPA route', 'compose overlay'] as const) {
     }
   });
 }
+
+for (const trigger of ['return from compose', 'scan after timeout', 'visibility after timeout'] as const) {
+  test(`rebinds a stale translation root to the replacement text on ${trigger}`, async (t) => {
+    const timers = createTimerHarness(t);
+    const cache = createCache();
+    const h = harness(t, { persistentCache: cache.store });
+    const article = h.append();
+    const reference = article.cloneNode(true) as HTMLElement;
+    expand(reference);
+    cache.seed(entryFor(reference, 'x-native'));
+    const clicks = clickMore(article);
+    h.controller.start();
+    await h.render();
+    const stale = assertRoot(article);
+    assert.equal(clicks(), 1);
+
+    if (trigger === 'return from compose') h.navigate('/compose/post');
+    else timers.expireAll();
+    assert.equal(h.activeExpands().length, 0);
+    const fullText = expand(article, true);
+    assert.equal(fullText.nextElementSibling, stale);
+    if (trigger === 'return from compose') h.navigate('/home');
+    else if (trigger === 'scan after timeout') h.scan();
+    else h.controller.handleArticleVisible(article);
+    await h.render();
+
+    const root = assertRoot(article);
+    assert.equal(stale.isConnected, false);
+    assert.equal(fullText.nextElementSibling, root);
+    assert.equal(fullText.style.display, 'none');
+    assertTailLinks(root);
+    find<HTMLButtonElement>(root, '[data-xat-toggle]').click();
+    assert.equal(fullText.style.display, '');
+    assert.equal(find(root, '[data-xat-body]').style.display, 'none');
+    assert.deepEqual(h.calls, []);
+    assert.equal(timers.active.size, 0);
+  });
+}
+
+for (const change of ['recycled tweet', 'incompatible source'] as const) {
+  test(`revalidates a scheduled cache mount after ${change}`, async (t) => {
+    const cache = createCache();
+    const h = harness(t, { persistentCache: cache.store });
+    const article = h.append();
+    cache.seed(entryFor(article, 'x-native', '过期 DOM 绑定的缓存译文'));
+    const clicks = clickMore(article);
+    h.controller.start();
+    await settle();
+    assert.deepEqual(cache.reads, [[makeCacheKey(fixtureId)]]);
+    assert.equal(article.querySelector(rootSelector), null);
+
+    if (change === 'recycled tweet') {
+      setTweetId(article, '9401');
+    } else {
+      find(candidate(article).textEl, 'span').textContent = 'An unrelated new source replaced the cached text.';
+      find(article, moreSelector).setAttribute('type', 'submit');
+    }
+    await h.render();
+    assert.equal(clicks(), 0);
+
+    if (change === 'recycled tweet') {
+      assert.equal(article.querySelector(rootSelector), null);
+      assert.equal(h.controller.getState().currentBatchUsed, 0);
+      assert.deepEqual(h.calls, []);
+    } else {
+      await h.render();
+      assert.deepEqual(h.calls, [fixtureId]);
+      assert.doesNotMatch(assertRoot(article).textContent ?? '', /过期 DOM 绑定的缓存译文/);
+      assert.equal(cache.saved(fixtureId).sourceHash, sourceOf(article).sourceHash);
+    }
+  });
+}
+
+test('checks the tweet identity immediately before clicking an admitted expand button', (t) => {
+  const timers = createTimerHarness(t);
+  const h = harness(t);
+  const article = h.append();
+  const clicks = clickMore(article);
+  const insertBefore = article.insertBefore.bind(article);
+  t.mock.method(article, 'insertBefore', (node: Element, reference: Node | null) => {
+    if (node.getAttribute('data-xat-state') === 'loading') setTweetId(article, '9402');
+    return insertBefore(node, reference);
+  });
+  h.controller.start();
+  assert.equal(extractTweetId(article), '9402');
+  assert.equal(clicks(), 0);
+  assert.equal(article.querySelector(rootSelector), null);
+  assert.equal(timers.active.size, 0);
+  assert.deepEqual(h.calls, []);
+});
+
+test('a detached expansion keeps its admission after the scheduler opens the next batch', async (t) => {
+  const timers = createTimerHarness(t);
+  const h = harness(t, { initialBatchSize: 2 });
+  const first = h.append();
+  const ordinary = h.append('9501', false);
+  h.append('9502', false);
+  h.controller.start();
+  await h.render();
+  const [oldObserver] = h.activeExpands();
+  assert.ok(oldObserver);
+  assert.equal(h.controller.getState().standbyCount, 1);
+  h.intersect(first, ordinary);
+  h.scrollTo(100);
+  await h.render();
+  assert.equal(h.controller.getState().currentBatchUsed, 1);
+  assert.deepEqual(h.calls, ['9501', '9502']);
+
+  first.remove();
+  const replacement = h.append();
+  const clicks = clickMore(replacement, () => expand(replacement));
+  h.intersect(replacement);
+  await h.render();
+  assert.equal(clicks(), 1);
+  assert.equal(oldObserver.active, false);
+  assert.equal(timers.active.size, 0);
+  assert.equal(h.controller.getState().currentBatchUsed, 1);
+  assert.deepEqual(h.calls, ['9501', '9502', fixtureId]);
+  assertTailLinks(assertRoot(replacement));
+});
+
+for (const path of ['queue', 'memory cache', 'timeout'] as const) {
+  test(`a live duplicate shares the first expansion result through ${path}`, async (t) => {
+    const timers = createTimerHarness(t);
+    const h = harness(t, { initialBatchSize: 1 });
+    await h.controller.bootstrap();
+    const first = h.append();
+    const firstClicks = clickMore(first);
+    h.controller.start();
+    const duplicate = h.append();
+    replaceWithLink(find(duplicate, moreSelector));
+    const duplicateClicks = clickMore(duplicate);
+    h.intersect(duplicate);
+    assert.equal(firstClicks(), 1);
+    assert.equal(duplicateClicks(), 0);
+    assert.equal(h.controller.getState().standbyCount, 0);
+
+    if (path === 'timeout') timers.expireAll();
+    else {
+      expand(first);
+      if (path === 'memory cache') h.publish(entryFor(first, 'openai', '同一帖子的全文译文'));
+      h.notify(first);
+    }
+    await h.render();
+
+    assert.deepEqual(h.calls, path === 'memory cache' ? [] : [fixtureId]);
+    assert.equal(h.controller.getState().currentBatchUsed, 1);
+    assert.equal(timers.active.size, 0);
+    const firstRoot = assertRoot(first);
+    const duplicateRoot = assertRoot(duplicate);
+    assert.equal(duplicateClicks(), 0);
+    assert.equal(candidate(duplicate).isTruncated, true);
+    assert.equal(candidate(duplicate).textEl.style.display, 'none');
+    assert.equal(duplicateRoot.getAttribute('data-xat-tier'), firstRoot.getAttribute('data-xat-tier'));
+    assert.match(find(duplicateRoot, '[data-xat-body]').textContent ?? '',
+      path === 'memory cache' ? /同一帖子的全文译文/ : /完整报告说明了接下来的工作/);
+  });
+}
+
+test('parking a cache-miss duplicate cancels the old cache-hit timer before standby unlock', async (t) => {
+  const timers = createTimerHarness(t);
+  const h = harness(t, { initialBatchSize: 1 });
+  await h.controller.bootstrap();
+  const incumbent = h.append('9601', false);
+  const old = h.append();
+  h.publish(entryFor(old, 'openai'));
+  h.controller.start();
+  await h.render();
+  assertRoot(old);
+  const [observer] = h.activeExpands();
+  assert.ok(observer);
+
+  const standby = h.append();
+  find(candidate(standby).textEl, 'span').textContent = 'An edited source now needs a new translation.';
+  const clicks = clickMore(standby, () => expand(standby));
+  h.controller.handleArticleVisible(standby);
+  assert.equal(h.controller.getState().standbyCount, 1);
+  assert.equal(observer.active, false);
+  assert.equal(timers.active.size, 0);
+  timers.expireAll();
+  assert.equal(clicks(), 0);
+
+  h.intersect(incumbent);
+  h.scrollTo(100);
+  await h.render();
+  assert.equal(clicks(), 1);
+  assert.deepEqual(h.calls, ['9601', fixtureId]);
+  assertTailLinks(assertRoot(standby));
+});
+
+for (const change of ['in place', 'replacement', 'second edit'] as const) {
+  test(`refreshes an admitted source once when the full text arrives behind a busy queue (${change})`, async (t) => {
+    const cache = createCache();
+    const blocker = deferred<ReturnType<typeof okResult<TranslatedPost>>>();
+    const retryResult = deferred<ReturnType<typeof okResult<TranslatedPost>>>();
+    const h = harness(t, {
+      persistentCache: cache.store,
+      translate: (tweetId) => (tweetId === '9701' ? blocker : retryResult).promise,
+    });
+    h.append('9701', false);
+    const article = h.append();
+    const reference = article.cloneNode(true) as HTMLElement;
+    const fullText = expand(reference);
+    const clicks = clickMore(article);
+    h.controller.start();
+    await h.render();
+    assert.deepEqual(h.calls, ['9701']);
+
+    find(article, moreSelector).remove();
+    h.notify(article);
+    assert.equal(h.activeExpands().length, 0);
+    assertRoot(article, 'loading');
+    const intermediate = sourceOf(article);
+    assert.equal(intermediate.sourceTruncated, false);
+    const textEl = candidate(article).textEl;
+    if (change === 'replacement') textEl.replaceWith(fullText);
+    else textEl.replaceChildren(...fullText.childNodes);
+    assert.notEqual(sourceOf(article).sourceHash, intermediate.sourceHash);
+    blocker.resolve(okResult(translation('9701')));
+    await h.render();
+    assert.deepEqual(h.calls, ['9701', fixtureId]);
+    if (change === 'second edit') {
+      find(candidate(article).textEl, 'span').textContent = 'The post was edited again after the one allowed retry.';
+    }
+    retryResult.resolve(okResult(translation(fixtureId)));
+    await h.render();
+
+    assert.equal(clicks(), 1);
+    assert.deepEqual(h.calls, ['9701', fixtureId]);
+    assert.equal(h.controller.getState().currentBatchUsed, 2);
+    if (change === 'second edit') {
+      assert.equal(article.querySelector(rootSelector), null);
+      assert.notEqual(cache.saved(fixtureId).sourceHash, sourceOf(article).sourceHash);
+    } else {
+      assertTailLinks(assertRoot(article));
+      assert.equal(cache.saved(fixtureId).sourceHash, sourceOf(article).sourceHash);
+    }
+  });
+}
+
+for (const result of ['success', 'error', 'cancelled'] as const) {
+  test(`finishing a folded LLM request after expansion handles ${result} without replacing the old translation`, async (t) => {
+    const cache = createCache();
+    const response = deferred<ExtensionResponse>();
+    const retryResponse = deferred<ExtensionResponse>();
+    let requests = 0;
+    const h = harness(t, {
+      persistentCache: cache.store,
+      sendMessage: (message) => message.type === 'TRANSLATE_WITH_OPENAI'
+        ? (++requests === 1 ? response.promise : retryResponse.promise)
+        : Promise.resolve({ ok: true, cancelled: true }),
+    });
+    const article = h.append();
+    cache.seed(entryFor(article, 'chrome-offline', '之前的免费译文'));
+    h.controller.start();
+    await h.render();
+    assert.equal(h.activeExpands().length, 1);
+    const root = assertRoot(article);
+    find<HTMLButtonElement>(root, '[data-xat-llm-retranslate]').click();
+    assert.equal(h.activeExpands().length, 0);
+    const textEl = expand(article);
+    h.controller.handleArticleVisible(article);
+    assert.equal(assertRoot(article), root);
+    assert.equal(textEl.style.display, 'none');
+    find(root, '[data-xat-llm-status="loading"]');
+
+    const code = result === 'error' ? 'OPENAI_NETWORK_ERROR' : 'OPENAI_CANCELLED';
+    response.resolve(result === 'success'
+      ? { ok: true, openaiTranslation: { tweetId: fixtureId, content: '只基于截断正文的结果' } }
+      : { ok: false, error: code, openaiError: { code, message: 'Request ended' } });
+    await settle();
+    h.controller.handleArticleVisible(article);
+    await h.render();
+    assert.equal(assertRoot(article), root);
+    assert.match(find(root, '[data-xat-body]').textContent ?? '', /之前的免费译文/);
+    assert.deepEqual(h.calls, []);
+    assert.equal(requests, 1);
+    if (result === 'cancelled') {
+      assert.equal(root.querySelector('[data-xat-llm-status]'), null);
+      return;
+    }
+    h.controller.handleArticleVisible(article);
+    const error = find(root, '[data-xat-llm-status="error"]');
+    assert.match(error.textContent ?? '', /正文已展开，请重试全文/);
+    find<HTMLButtonElement>(error, '[data-xat-llm-retry]').click();
+    const retry = h.messages[1];
+    assert.equal(retry?.type, 'TRANSLATE_WITH_OPENAI');
+    assert.match(retry.encodedText, /The full report explains the next steps/);
+    retryResponse.resolve({ ok: true, openaiTranslation: { tweetId: fixtureId, content: '已按完整正文重试' } });
+    await h.render();
+    const updatedRoot = assertRoot(article);
+    assert.equal(updatedRoot.getAttribute('data-xat-tier'), 'llm');
+    assert.match(find(updatedRoot, '[data-xat-body]').textContent ?? '', /已按完整正文重试/);
+    assertTailLinks(updatedRoot);
+  });
+}
+
+for (const outcome of ['expanded', 'timeout'] as const) {
+  test(`a failed post remount attaches to the matching manual request after ${outcome}`, async (t) => {
+    const timers = createTimerHarness(t);
+    const response = deferred<ExtensionResponse>();
+    const h = harness(t, {
+      translate: async () => errResult('X_NATIVE_UNAVAILABLE', 'Translation unavailable'),
+      sendMessage: () => response.promise,
+    });
+    const failed = h.append();
+    if (outcome === 'expanded') expand(failed);
+    else replaceWithLink(find(failed, moreSelector));
+    h.controller.start();
+    await h.render();
+    find<HTMLButtonElement>(assertRoot(failed, 'failed'), '[data-xat-llm-retranslate]').click();
+    assert.deepEqual(h.calls, [fixtureId]);
+    failed.remove();
+
+    const remount = h.append();
+    const originalLine = find(candidate(remount).textEl, 'span');
+    const lineBeforeClick = originalLine.textContent;
+    if (outcome === 'timeout') originalLine.textContent = 'This intermediate text has a different fingerprint.';
+    const clicks = clickMore(remount);
+    h.intersect(remount);
+    assert.equal(clicks(), 1);
+    assertRoot(remount, 'loading');
+    if (outcome === 'expanded') {
+      expand(remount, true);
+      h.notify(remount);
+    } else {
+      originalLine.textContent = lineBeforeClick;
+      timers.expireAll();
+    }
+    await h.render();
+    const attached = assertRoot(remount, 'failed');
+    find(attached, '[data-xat-llm-status="loading"]');
+    assert.deepEqual(h.calls, [fixtureId]);
+    assert.equal(h.activeExpands().length, 0);
+    assert.equal(timers.active.size, 0);
+
+    response.resolve({ ok: true, openaiTranslation: { tweetId: fixtureId, content: '重挂后收到的大模型译文' } });
+    await h.render();
+    const root = assertRoot(remount);
+    assert.equal(root.getAttribute('data-xat-tier'), 'llm');
+    assert.match(find(root, '[data-xat-body]').textContent ?? '', /重挂后收到的大模型译文/);
+    assert.deepEqual(h.calls, [fixtureId]);
+  });
+}
+
+test('a failed expansion stays suppressed on a same-route remount even without a translation cache', async (t) => {
+  const timers = createTimerHarness(t);
+  const h = harness(t, { translate: async () => errResult('X_NATIVE_UNAVAILABLE', 'Translation unavailable') });
+  const article = h.append();
+  const clicks = clickMore(article);
+  h.controller.start();
+  timers.expireAll();
+  await h.render();
+  assert.equal(clicks(), 1);
+  assertRoot(article, 'failed');
+  assert.equal(h.controller.getState().cacheSize, 0);
+  article.remove();
+
+  const remount = h.append();
+  const remountClicks = clickMore(remount);
+  h.intersect(remount);
+  await h.render();
+  assert.equal(remountClicks(), 0);
+  assertRoot(remount, 'failed');
+  assert.deepEqual(h.calls, [fixtureId, fixtureId]);
+  assert.equal(h.controller.getState().cacheSize, 0);
+  assert.equal(timers.active.size, 0);
+});

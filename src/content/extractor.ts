@@ -113,7 +113,7 @@ export function findInPlaceExpandButton(article: Element): HTMLButtonElement | n
       (button.getAttribute('type') ?? '').trim().toLowerCase() !== 'button' ||
       button.hasAttribute('href') || button.hasAttribute('data-href') || button.hasAttribute('formaction') ||
       (role !== null && role.trim().toLowerCase() !== 'button') ||
-      hasAncestorWithin(article, button, navigationSelector) ||
+      button.closest(navigationSelector) !== null ||
       button.querySelector(navigationSelector) !== null ||
       button.disabled || (button.getAttribute('aria-disabled') ?? '').trim().toLowerCase() === 'true' ||
       button.hidden || (button.getAttribute('aria-hidden') ?? '').trim().toLowerCase() === 'true'
