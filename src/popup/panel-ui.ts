@@ -3,6 +3,7 @@ import type { ChromeOfflineAdapter } from '../content/chrome-offline-adapter.ts'
 import type { ExtensionMessage, ExtensionResponse } from '../shared/messages.ts';
 import { getDefaultTranslatorCtor, PRESET_OFFLINE_LANGUAGES } from '../shared/offline-languages.ts';
 import type { OfflinePackController, OfflinePackSnapshot, OfflinePackState } from '../shared/offline-languages.ts';
+import type { OpenAIConfig } from '../shared/openai-config.ts';
 import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_ENABLED,
@@ -13,6 +14,8 @@ import {
   writeBatchSize,
   writeEnabled,
 } from '../shared/storage.ts';
+import { bindOpenAISection, buildOpenAISectionElement } from './openai-section.ts';
+import type { RequestHostPermissionFn, WriteOpenAIConfigFn } from './openai-section.ts';
 
 export type SendMessageFn = (message: ExtensionMessage) => Promise<ExtensionResponse | null | undefined>;
 export type SettingsPanelMode = 'modal' | 'window';
@@ -35,6 +38,10 @@ export interface SettingsPanelDeps {
   writeEnabledFn?: (enabled: boolean) => Promise<void>;
   readBatchSizeFn?: () => Promise<number>;
   writeBatchSizeFn?: (batchSize: number) => Promise<void>;
+  readOpenAIConfigFn?: () => Promise<OpenAIConfig>;
+  writeOpenAIConfigFn?: WriteOpenAIConfigFn;
+  requestHostPermissionFn?: RequestHostPermissionFn;
+  openaiSaveDebounceMs?: number;
   offlinePacks?: OfflinePackController | null;
   addStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
   removeStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
@@ -48,6 +55,7 @@ export interface RefreshSettingsPanelOptions {
 
 export interface SettingsPanelHandle {
   refresh(options?: RefreshSettingsPanelOptions): Promise<void>;
+  onPanelHide(): Promise<void>;
   dispose(): void;
 }
 
@@ -316,7 +324,8 @@ export function buildSettingsPanelElement(doc: Document, options: SettingsPanelB
   offlineFeedback.textContent = DEFAULT_OFFLINE_FEEDBACK;
 
   offlineSection.append(offlineHeader, offlineControls, progressWrap, offlineFeedback);
-  main.append(header, toggleRow, batchSection, offlineSection);
+  const openaiSection = buildOpenAISectionElement(doc);
+  main.append(header, toggleRow, batchSection, offlineSection, openaiSection);
   return main;
 }
 
@@ -648,6 +657,15 @@ export async function bindSettingsPanel(
   } = getElements(root);
 
   syncOfflineLanguageOptions(offlineSelect);
+
+  const openaiSection = bindOpenAISection(root, {
+    mode,
+    sendMessage,
+    readOpenAIConfigFn: deps.readOpenAIConfigFn,
+    writeOpenAIConfigFn: deps.writeOpenAIConfigFn,
+    requestHostPermissionFn: deps.requestHostPermissionFn,
+    debounceMs: deps.openaiSaveDebounceMs,
+  });
 
   const ownedAdapter: ChromeOfflineAdapter | null =
     deps.offlinePacks === undefined && getDefaultTranslatorCtor()
@@ -1062,6 +1080,10 @@ export async function bindSettingsPanel(
         }
       }
     }
+
+    if (STORAGE_KEYS.OPENAI_CONFIG in changes) {
+      openaiSection.handleStorageChange(changes[STORAGE_KEYS.OPENAI_CONFIG]?.newValue);
+    }
   };
 
   const loadSettings = async (isInitial: boolean, preserveDraft = false): Promise<void> => {
@@ -1166,19 +1188,28 @@ export async function bindSettingsPanel(
   batchInput.addEventListener('compositionend', handleBatchEvent);
   toggle.addEventListener('change', handleToggleChange);
 
-  // Start offline availability sync without blocking master toggle or batch input enablement.
+  // Start offline availability sync and OpenAI config load without blocking master toggle or batch input enablement.
   void syncOfflinePack(getSelectValue(offlineSelect));
-  await loadSettings(true);
+  const initialSettingsLoad = loadSettings(true);
+  void openaiSection.load();
+  await initialSettingsLoad;
 
   return {
     async refresh(options?: RefreshSettingsPanelOptions): Promise<void> {
       if (disposed) return;
+      const preserveDraft = options?.preserveDraft === true;
       const offlineSync = syncOfflinePack(
         getSelectValue(offlineSelect),
         options?.preserveOfflineError === true,
       );
-      await loadSettings(false, options?.preserveDraft === true);
-      await offlineSync;
+      const openaiLoad = openaiSection.load({ preserveDraft });
+      await loadSettings(false, preserveDraft);
+      await Promise.all([offlineSync, openaiLoad]);
+    },
+    onPanelHide(): Promise<void> {
+      openaiSection.resetApiKeyVisibility();
+      if (disposed) return Promise.resolve();
+      return openaiSection.flush({ silent: true });
     },
     dispose(): void {
       if (disposed) return;
@@ -1190,6 +1221,7 @@ export async function bindSettingsPanel(
       batchInput.removeEventListener('input', handleBatchEvent);
       batchInput.removeEventListener('compositionend', handleBatchEvent);
       toggle.removeEventListener('change', handleToggleChange);
+      openaiSection.dispose();
       ownedAdapter?.stop();
     },
   };

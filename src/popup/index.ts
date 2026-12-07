@@ -1,6 +1,9 @@
 import { createChromeOfflineAdapter } from '../content/chrome-offline-adapter.ts';
 import { getDefaultTranslatorCtor } from '../shared/offline-languages.ts';
 import type { OfflinePackController } from '../shared/offline-languages.ts';
+import type { OpenAIConfig } from '../shared/openai-config.ts';
+import { resetApiKeyVisibilityElements } from './openai-section.ts';
+import type { RequestHostPermissionFn, WriteOpenAIConfigFn } from './openai-section.ts';
 import { bindSettingsPanel } from './panel-ui.ts';
 import type { PanelStorageChangeListener, SendMessageFn, SettingsPanelHandle } from './panel-ui.ts';
 
@@ -12,6 +15,10 @@ export interface PopupDeps {
   writeEnabledFn?: (enabled: boolean) => Promise<void>;
   readBatchSizeFn?: () => Promise<number>;
   writeBatchSizeFn?: (batchSize: number) => Promise<void>;
+  readOpenAIConfigFn?: () => Promise<OpenAIConfig>;
+  writeOpenAIConfigFn?: WriteOpenAIConfigFn;
+  requestHostPermissionFn?: RequestHostPermissionFn;
+  openaiSaveDebounceMs?: number;
   offlinePacks?: OfflinePackController;
   addStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
   removeStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
@@ -43,7 +50,12 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
     if (typeof win?.removeEventListener === 'function') {
       win.removeEventListener('focus', onFocus);
     }
-    handle?.dispose();
+    if (handle) {
+      void handle.onPanelHide();
+      handle.dispose();
+    } else {
+      resetApiKeyVisibilityElements(doc);
+    }
     localAdapter?.stop();
   };
 
@@ -60,11 +72,16 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
       writeEnabledFn: deps?.writeEnabledFn,
       readBatchSizeFn: deps?.readBatchSizeFn,
       writeBatchSizeFn: deps?.writeBatchSizeFn,
+      readOpenAIConfigFn: deps?.readOpenAIConfigFn,
+      writeOpenAIConfigFn: deps?.writeOpenAIConfigFn,
+      requestHostPermissionFn: deps?.requestHostPermissionFn,
+      openaiSaveDebounceMs: deps?.openaiSaveDebounceMs,
       offlinePacks,
       addStorageChangeListener: deps?.addStorageChangeListener,
       removeStorageChangeListener: deps?.removeStorageChangeListener,
     });
     if (cleanedUp) {
+      void handle.onPanelHide();
       handle.dispose();
     } else if (pendingFocusRefresh) {
       pendingFocusRefresh = false;

@@ -49,6 +49,7 @@
   --lumno-color-error: #ef4444;
   --lumno-color-error-text: #dc2626;
   --lumno-color-error-bg: rgba(239, 68, 68, 0.07);
+  --lumno-color-success-text: #15803d;
 
   --lumno-color-badge-bg: rgba(15, 23, 42, 0.04);
   --lumno-color-badge-border: rgba(15, 23, 42, 0.06);
@@ -128,6 +129,7 @@
     --lumno-color-error: #f87171;
     --lumno-color-error-text: #f87171;
     --lumno-color-error-bg: rgba(248, 113, 113, 0.12);
+    --lumno-color-success-text: #86efac;
 
     --lumno-color-badge-bg: rgba(255, 255, 255, 0.06);
     --lumno-color-badge-border: rgba(255, 255, 255, 0.10);
@@ -206,6 +208,7 @@
   --lumno-color-error: #ef4444;
   --lumno-color-error-text: #dc2626;
   --lumno-color-error-bg: rgba(239, 68, 68, 0.07);
+  --lumno-color-success-text: #15803d;
 
   --lumno-color-badge-bg: rgba(15, 23, 42, 0.04);
   --lumno-color-badge-border: rgba(15, 23, 42, 0.06);
@@ -283,6 +286,7 @@
   --lumno-color-error: #f87171;
   --lumno-color-error-text: #f87171;
   --lumno-color-error-bg: rgba(248, 113, 113, 0.12);
+  --lumno-color-success-text: #86efac;
 
   --lumno-color-badge-bg: rgba(255, 255, 255, 0.06);
   --lumno-color-badge-border: rgba(255, 255, 255, 0.10);
@@ -347,6 +351,8 @@ body {
   font-family: var(--lumno-font-sans);
   font-size: 13px;
   line-height: 1.45;
+  overflow-y: auto;
+  overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -620,8 +626,19 @@ body {
   border-top: 0.5px solid var(--lumno-color-divider);
 }
 
-.offline-pack-section {
+.openai-section {
+  gap: 0;
   padding-bottom: 2px;
+}
+
+.field-label {
+  display: block;
+  margin-top: 8px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--lumno-color-text-muted);
 }
 
 .number-input {
@@ -674,17 +691,144 @@ body {
   cursor: not-allowed;
 }
 
+.text-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: var(--lumno-radius-md);
+  border: 1px solid var(--lumno-color-control-border);
+  background: var(--lumno-color-control-bg);
+  color: var(--lumno-color-text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  outline: none;
+  box-shadow: none;
+  transition:
+    border-color var(--lumno-duration-md) ease,
+    background-color var(--lumno-duration-lg) ease;
+}
+
+.text-input::placeholder {
+  color: var(--lumno-color-text-muted);
+  opacity: 0.72;
+}
+
+.text-input:hover:not(:disabled),
+.text-input:focus:not(:disabled) {
+  border-color: var(--lumno-color-focus-ring);
+  background: var(--lumno-color-input-focus-bg);
+  outline: none;
+  box-shadow: none;
+}
+
+.text-input.is-invalid,
+.text-input[aria-invalid="true"],
+.text-input.is-invalid:hover:not(:disabled),
+.text-input[aria-invalid="true"]:hover:not(:disabled),
+.text-input.is-invalid:focus:not(:disabled),
+.text-input[aria-invalid="true"]:focus:not(:disabled) {
+  border-color: var(--lumno-color-error);
+  background: var(--lumno-color-error-bg);
+  outline: none;
+  box-shadow: none;
+}
+
+.text-input.is-invalid:focus-visible:not(:disabled),
+.text-input[aria-invalid="true"]:focus-visible:not(:disabled) {
+  outline: 1.5px solid var(--lumno-color-error);
+  outline-offset: 1px;
+}
+
+.text-input:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.secret-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.secret-input {
+  padding-inline-end: 36px;
+}
+
+.icon-toggle-btn {
+  position: absolute;
+  inset-inline-end: 3px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lumno-color-ghost-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color var(--lumno-duration-sm) ease,
+    color var(--lumno-duration-sm) ease,
+    transform var(--lumno-duration-2xs) ease;
+}
+
+.icon-toggle-btn:hover {
+  background: var(--lumno-color-ghost-hover-bg);
+  color: var(--lumno-color-text);
+}
+
+.icon-toggle-btn:active {
+  transform: scale(0.94);
+}
+
+.icon-toggle-btn:focus-visible {
+  outline: 2px solid var(--lumno-color-focus-ring);
+  outline-offset: 1px;
+}
+
+.icon-toggle-btn svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+  pointer-events: none;
+}
+
+.openai-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.openai-test-btn {
+  min-width: 84px;
+}
+
 .setting-feedback {
   margin: 0;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   line-height: 1.45;
+  overflow-wrap: break-word;
   color: var(--lumno-color-text-muted);
   transition: color var(--lumno-duration-sm) ease;
 }
 
 .setting-feedback.is-error {
   color: var(--lumno-color-error-text);
+}
+
+.setting-feedback.is-success {
+  color: var(--lumno-color-success-text);
+}
+
+.openai-section .setting-feedback:not(:empty) {
+  margin-top: 8px;
 }
 
 .offline-pack-header {
@@ -1064,6 +1208,8 @@ select.offline-select option::checkmark {
   .xat-modal-dialog,
   .close-btn,
   .number-input,
+  .text-input,
+  .icon-toggle-btn,
   .status-badge,
   select.offline-select,
   select.offline-select::picker(select),

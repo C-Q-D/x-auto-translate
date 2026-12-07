@@ -1,6 +1,7 @@
 export const STORAGE_KEYS = {
   ENABLED: 'xat_enabled',
   BATCH_SIZE: 'xat_batch_size',
+  OPENAI_CONFIG: 'xat_openai_config',
 } as const;
 
 export const DEFAULT_ENABLED = true;

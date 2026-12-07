@@ -34,6 +34,7 @@ test('manifest.json enforces MV3 minimal permissions and valid popup/build targe
     manifest_version: number;
     permissions: string[];
     host_permissions: string[];
+    optional_host_permissions: string[];
     icons?: Record<string, string>;
     action?: { default_popup?: string; default_title?: string };
   };
@@ -44,6 +45,11 @@ test('manifest.json enforces MV3 minimal permissions and valid popup/build targe
     'https://x.com/*',
     'https://twitter.com/*',
     'https://api.x.com/*',
+  ]);
+  assert.deepEqual(manifest.optional_host_permissions, [
+    'https://*/*',
+    'http://localhost/*',
+    'http://127.0.0.1/*',
   ]);
   assert.equal(manifest.icons, undefined);
   assert.equal(manifest.action?.default_popup, undefined);

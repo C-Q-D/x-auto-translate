@@ -9,6 +9,11 @@
     "https://twitter.com/*",
     "https://api.x.com/*"
   ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
   "action": {
     "default_title": "X Auto Translate"
   },

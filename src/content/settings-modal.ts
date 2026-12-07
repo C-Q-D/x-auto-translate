@@ -1,3 +1,4 @@
+import { resetApiKeyVisibilityElements } from '../popup/openai-section.ts';
 import { SETTINGS_PANEL_CSS } from '../popup/panel-styles.ts';
 import { bindSettingsPanel, buildSettingsPanelElement } from '../popup/panel-ui.ts';
 import type { SettingsPanelDeps, SettingsPanelHandle } from '../popup/panel-ui.ts';
@@ -119,18 +120,38 @@ export function createSettingsModal(
   let host: HTMLElement | null = null;
   let shadowRoot: ShadowRoot | null = null;
   let dialog: HTMLDialogElement | null = null;
+  let panelElement: HTMLElement | null = null;
   let panelHandle: SettingsPanelHandle | null = null;
   let backdropClickHandler: ((event: Event) => void) | null = null;
+  let dialogCloseHandler: (() => void) | null = null;
+  let hiddenHandled = false;
+  let pendingHide = false;
   let pendingRefresh = false;
   let disposed = false;
 
   const getDoc = (): Document => deps?.doc ?? document;
+
+  const handleDialogClosed = (): void => {
+    if (hiddenHandled) {
+      return;
+    }
+    hiddenHandled = true;
+    if (panelHandle) {
+      void panelHandle.onPanelHide();
+      return;
+    }
+    pendingHide = true;
+    if (panelElement) {
+      resetApiKeyVisibilityElements(panelElement);
+    }
+  };
 
   const close = (): void => {
     if (!dialog || !isDialogOpen(dialog)) {
       return;
     }
     closeDialog(dialog);
+    handleDialogClosed();
   };
 
   const ensureMounted = (doc: Document, win: SettingsModalWindowLike | null): boolean => {
@@ -163,6 +184,15 @@ export function createSettingsModal(
       onClose: close,
     });
     nextDialog.append(panel);
+
+    const onDialogClose = (): void => {
+      if (isDialogOpen(nextDialog)) {
+        return;
+      }
+      handleDialogClosed();
+    };
+    dialogCloseHandler = onDialogClose;
+    nextDialog.addEventListener('close', onDialogClose);
 
     const dialogCtor =
       win?.HTMLDialogElement ?? (typeof HTMLDialogElement === 'undefined' ? undefined : HTMLDialogElement);
@@ -205,6 +235,7 @@ export function createSettingsModal(
     host = nextHost;
     shadowRoot = attachedShadow;
     dialog = nextDialog;
+    panelElement = panel;
     deps?.onMountRoot?.(shadowRoot ?? nextHost);
 
     void bindSettingsPanel(panel, {
@@ -215,17 +246,28 @@ export function createSettingsModal(
       writeEnabledFn: deps?.writeEnabledFn,
       readBatchSizeFn: deps?.readBatchSizeFn,
       writeBatchSizeFn: deps?.writeBatchSizeFn,
+      readOpenAIConfigFn: deps?.readOpenAIConfigFn,
+      writeOpenAIConfigFn: deps?.writeOpenAIConfigFn,
+      requestHostPermissionFn: deps?.requestHostPermissionFn,
+      openaiSaveDebounceMs: deps?.openaiSaveDebounceMs,
       addStorageChangeListener: deps?.addStorageChangeListener,
       removeStorageChangeListener: deps?.removeStorageChangeListener,
       scheduleFrame: deps?.scheduleFrame,
     }).then(
       (handle) => {
         if (disposed || dialog !== nextDialog) {
+          if (pendingHide) {
+            pendingHide = false;
+            void handle.onPanelHide();
+          }
           handle.dispose();
           return;
         }
         panelHandle = handle;
-        if (pendingRefresh && isDialogOpen(nextDialog)) {
+        if (pendingHide && !isDialogOpen(nextDialog)) {
+          pendingHide = false;
+          void handle.onPanelHide();
+        } else if (pendingRefresh && isDialogOpen(nextDialog)) {
           pendingRefresh = false;
           void handle.refresh();
         }
@@ -248,6 +290,8 @@ export function createSettingsModal(
     if (!dialog) {
       return;
     }
+    hiddenHandled = false;
+    pendingHide = false;
     dialog.setAttribute('data-theme', detectTheme(doc, win));
     if (!isDialogOpen(dialog)) {
       showDialog(dialog);
@@ -282,6 +326,10 @@ export function createSettingsModal(
     disposed = true;
     pendingRefresh = false;
     close();
+    if (dialog && dialogCloseHandler) {
+      dialog.removeEventListener('close', dialogCloseHandler);
+    }
+    dialogCloseHandler = null;
     if (dialog && backdropClickHandler) {
       dialog.removeEventListener('click', backdropClickHandler);
     }
@@ -292,6 +340,8 @@ export function createSettingsModal(
     host = null;
     shadowRoot = null;
     dialog = null;
+    panelElement = null;
+    hiddenHandled = false;
   };
 
   return {

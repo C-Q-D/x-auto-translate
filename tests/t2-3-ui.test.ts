@@ -31,6 +31,7 @@ const popupHtml = readFileSync(resolve(rootDir, 'src/popup/popup.html'), 'utf8')
 const popupCss = readFileSync(resolve(rootDir, 'src/popup/popup.css'), 'utf8');
 const panelStylesSource = readFileSync(resolve(rootDir, 'src/popup/panel-styles.ts'), 'utf8');
 const panelUiSource = readFileSync(resolve(rootDir, 'src/popup/panel-ui.ts'), 'utf8');
+const openaiSectionSource = readFileSync(resolve(rootDir, 'src/popup/openai-section.ts'), 'utf8');
 const popupIndexSource = readFileSync(resolve(rootDir, 'src/popup/index.ts'), 'utf8');
 const settingsModalSource = readFileSync(resolve(rootDir, 'src/content/settings-modal.ts'), 'utf8');
 
@@ -129,10 +130,11 @@ function createMockOfflineController(overrides: Partial<OfflinePackController> =
 }
 
 test('popup.css stays byte-identical to SETTINGS_PANEL_CSS and meets Lumno / security source guards', () => {
-  assert.equal(popupCss.trim(), SETTINGS_PANEL_CSS.trim());
+  assert.equal(popupCss.replace(/\r\n/g, '\n').trim(), SETTINGS_PANEL_CSS.replace(/\r\n/g, '\n').trim());
 
+  const sanitizedPopupHtml = popupHtml.replace('placeholder="https://api.openai.com/v1"', '');
   const strictNoHttpFiles = [
-    ['popup.html', popupHtml],
+    ['popup.html', sanitizedPopupHtml],
     ['popup.css', popupCss],
     ['panel-styles.ts', panelStylesSource],
     ['index.ts', popupIndexSource],
@@ -143,22 +145,36 @@ test('popup.css stays byte-identical to SETTINGS_PANEL_CSS and meets Lumno / sec
     assert.equal(/https?:\/\//i.test(content), false, `${name} must not contain http(s):// URLs`);
   }
 
-  // panel-ui.ts may only contain the fixed W3C SVG XML namespace identifier for createElementNS.
-  const panelUiUrls = panelUiSource.match(/https?:\/\/[^\s'"`)]+/gi) ?? [];
-  assert.deepEqual(
-    panelUiUrls.filter((uri) => uri !== 'http://www.w3.org/2000/svg'),
-    [],
-    'panel-ui.ts must not contain external http(s):// URLs',
-  );
+  // panel-ui.ts and openai-section.ts may only contain the fixed W3C SVG XML namespace identifier for createElementNS.
+  for (const [name, content] of [
+    ['panel-ui.ts', panelUiSource],
+    ['openai-section.ts', openaiSectionSource],
+  ] as const) {
+    const urls = content.match(/https?:\/\/[^\s'"`)]+/gi) ?? [];
+    assert.deepEqual(
+      urls.filter((uri) => uri !== 'http://www.w3.org/2000/svg'),
+      [],
+      `${name} must not contain external http(s):// URLs`,
+    );
+  }
 
-  for (const [name, content] of [...strictNoHttpFiles, ['panel-ui.ts', panelUiSource] as const]) {
+  for (const [name, content] of [
+    ['popup.html', popupHtml],
+    ['popup.css', popupCss],
+    ['panel-styles.ts', panelStylesSource],
+    ['index.ts', popupIndexSource],
+    ['settings-modal.ts', settingsModalSource],
+    ['panel-ui.ts', panelUiSource],
+    ['openai-section.ts', openaiSectionSource],
+  ] as const) {
     assert.equal(/\binnerHTML\b/.test(content), false, `${name} must not use innerHTML`);
   }
 
   const forbiddenPattern =
-    /openai|base\s*url|api\s*key|测试连接|清空缓存|缓存时长|翻译源|双语|目标语言|提示词|黑白名单|费用|设置页|options_page|大模型重翻/i;
+    /清空缓存|缓存时长|翻译源|双语|目标语言|提示词|黑白名单|费用|设置页|options_page|大模型重翻/i;
   assert.equal(forbiddenPattern.test(popupHtml), false);
   assert.equal(forbiddenPattern.test(panelUiSource), false);
+  assert.equal(forbiddenPattern.test(openaiSectionSource), false);
   assert.equal(/保存/.test(popupHtml), false);
 
   assert.match(SETTINGS_PANEL_CSS, /appearance:\s*base-select/);

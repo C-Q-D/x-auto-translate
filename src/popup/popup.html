@@ -61,6 +61,64 @@
         </div>
         <p id="offline-pack-feedback" class="setting-feedback" aria-live="polite">列表外语种可在推文旁点「重试」下载</p>
       </section>
+      <section class="setting-section openai-section" aria-labelledby="openai-config-title">
+        <span id="openai-config-title" class="setting-label">OpenAI 兼容模型</span>
+        <label class="field-label" for="openai-base-url-input">接口地址（Base URL）</label>
+        <input
+          id="openai-base-url-input"
+          class="text-input"
+          type="text"
+          inputmode="url"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="https://api.openai.com/v1"
+          aria-describedby="openai-config-feedback"
+          aria-invalid="false"
+        />
+        <label class="field-label" for="openai-api-key-input">密钥（API Key）</label>
+        <div class="secret-input-wrap">
+          <input
+            id="openai-api-key-input"
+            class="text-input secret-input"
+            type="password"
+            autocomplete="new-password"
+            spellcheck="false"
+            placeholder="sk-..."
+            aria-describedby="openai-config-feedback"
+            aria-invalid="false"
+          />
+          <button
+            id="openai-api-key-toggle"
+            class="icon-toggle-btn"
+            type="button"
+            aria-label="显示密钥"
+            aria-pressed="false"
+            title="显示密钥"
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M1.75 8C3.15 5.25 5.4 3.75 8 3.75C10.6 3.75 12.85 5.25 14.25 8C12.85 10.75 10.6 12.25 8 12.25C5.4 12.25 3.15 10.75 1.75 8Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.4" />
+            </svg>
+          </button>
+        </div>
+        <label class="field-label" for="openai-model-input">模型名（Model）</label>
+        <input
+          id="openai-model-input"
+          class="text-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="例如 gpt-4o-mini / deepseek-chat"
+          aria-describedby="openai-config-feedback"
+          aria-invalid="false"
+        />
+        <div class="openai-actions">
+          <button id="openai-test-btn" class="primary-btn openai-test-btn" type="button">
+            <span class="btn-label">测试连接</span>
+          </button>
+        </div>
+        <p id="openai-config-feedback" class="setting-feedback" role="status" aria-live="polite"></p>
+      </section>
     </main>
     <script type="module" src="./index.js"></script>
   </body>

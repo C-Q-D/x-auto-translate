@@ -4,7 +4,16 @@ import {
   createPersistentTranslationCache,
 } from '../shared/cache.ts';
 import type { TranslationCacheStore } from '../shared/cache.ts';
+import { formatOpenAIErrorMessage } from '../shared/errors.ts';
+import type { OpenAIError } from '../shared/errors.ts';
 import type { ContentCommandMessage, ExtensionMessage, ExtensionResponse } from '../shared/messages.ts';
+import {
+  getDefaultOpenAIStorageArea,
+  readOpenAIConfig,
+  validateOpenAIConfigForSave,
+  validateOpenAIConfigForTest,
+  writeOpenAIConfig,
+} from '../shared/openai-config.ts';
 import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_ENABLED,
@@ -18,6 +27,7 @@ import {
   writeStorage,
 } from '../shared/storage.ts';
 import type { StorageAreaLike } from '../shared/storage.ts';
+import { testOpenAIConnection } from './openai-client.ts';
 
 export interface AlarmLike {
   name: string;
@@ -45,13 +55,40 @@ interface WindowLike {
   height?: number;
 }
 
-const FALLBACK_WIDTH = 388;
-const FALLBACK_HEIGHT = 500;
+export const FALLBACK_WIDTH = 388;
+export const FALLBACK_HEIGHT = 700;
+export const MIN_CLAMPED_FALLBACK_HEIGHT = 500;
+const FALLBACK_HEIGHT_MARGIN = 64;
+
+export function computeFallbackHeight(currentWindowHeight: number | undefined): number {
+  if (typeof currentWindowHeight !== 'number' || !Number.isFinite(currentWindowHeight)) {
+    return FALLBACK_HEIGHT;
+  }
+  return Math.min(
+    FALLBACK_HEIGHT,
+    Math.max(MIN_CLAMPED_FALLBACK_HEIGHT, Math.floor(currentWindowHeight - FALLBACK_HEIGHT_MARGIN)),
+  );
+}
+
+export interface PermissionsApiLike {
+  contains(permissions: { origins: string[] }): Promise<boolean>;
+  request(permissions: { origins: string[] }): Promise<boolean>;
+}
+
+export interface HandleMessageDeps {
+  permissions?: PermissionsApiLike | null;
+  fetchFn?: typeof fetch;
+  openaiTimeoutMs?: number;
+  openFallback?: () => Promise<void>;
+}
 
 export interface BackgroundDeps {
   storageArea?: StorageAreaLike;
   cacheStore?: TranslationCacheStore;
   alarms?: AlarmsApiLike;
+  permissions?: PermissionsApiLike | null;
+  fetchFn?: typeof fetch;
+  openaiTimeoutMs?: number;
   action?: { onClicked?: { addListener(callback: (tab: ActionTab) => void): void } };
   tabs?: { sendMessage(tabId: number, message: ContentCommandMessage): Promise<unknown> };
   windows?: {
@@ -86,7 +123,7 @@ export function isSupportedXUrl(url: string | undefined): boolean {
 
 const storageWriteTails = new WeakMap<StorageAreaLike, Promise<void>>();
 
-function runStorageWriteInOrder(area: StorageAreaLike, write: () => Promise<void>): Promise<void> {
+function runStorageWriteInOrder<T>(area: StorageAreaLike, write: () => Promise<T>): Promise<T> {
   const result = (storageWriteTails.get(area) ?? Promise.resolve()).then(write);
   storageWriteTails.set(area, result.then(() => undefined, () => undefined));
   return result;
@@ -113,11 +150,117 @@ export async function ensureCleanupAlarm(
   await alarms?.create(CACHE_CLEANUP_ALARM_NAME, { periodInMinutes: CACHE_CLEANUP_PERIOD_MINUTES });
 }
 
+function openAIErrorResponse(openaiError: OpenAIError): ExtensionResponse {
+  return { ok: false, error: openaiError.code, openaiError };
+}
+
+function permissionDenied(): ExtensionResponse {
+  const code = 'OPENAI_PERMISSION_DENIED';
+  return openAIErrorResponse({ code, message: formatOpenAIErrorMessage(code) });
+}
+
+function isUserGesturePermissionError(error: unknown): boolean {
+  if (error instanceof Error && error.name === 'NotAllowedError') return true;
+  return typeof error === 'object' && error !== null && 'message' in error &&
+    typeof error.message === 'string' && /user\s*gesture/i.test(error.message);
+}
+
+const safeErrorNames = new Set([
+  'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
+  'AbortError', 'InvalidStateError', 'NotAllowedError', 'SecurityError', 'TimeoutError',
+]);
+
+function safeErrorName(error: unknown): string {
+  const name = error instanceof Error ? error.name : '';
+  return safeErrorNames.has(name) ? name : 'UnknownError';
+}
+
+function reportSanitizedFailure(warn: BackgroundDeps['warn'], operation: string, error: unknown): void {
+  warn?.('[x-auto-translate] background operation failed', { operation, errorName: safeErrorName(error) });
+}
+
+async function handleOpenAIConnectionTest(
+  input: unknown,
+  requestPermission: boolean,
+  storageArea?: StorageAreaLike,
+  warn?: BackgroundDeps['warn'],
+  extraDeps?: HandleMessageDeps,
+): Promise<ExtensionResponse> {
+  const validated = validateOpenAIConfigForTest(input);
+  if (!validated.ok) return openAIErrorResponse(validated.error);
+
+  const permissions = extraDeps && 'permissions' in extraDeps
+    ? extraDeps.permissions
+    : (typeof chrome === 'undefined' ? null : (chrome.permissions ?? null));
+  if (!permissions) return permissionDenied();
+  const origins = { origins: [validated.originPattern] };
+
+  const containsPermission = async (): Promise<boolean | null> => {
+    try {
+      return await permissions.contains(origins);
+    } catch (error) {
+      reportSanitizedFailure(warn, 'openai_permission_contains', error);
+      return null;
+    }
+  };
+
+  if (requestPermission) {
+    try {
+      // Invoke request in the message listener's synchronous user gesture window.
+      const permissionPromise = Promise.resolve(permissions.request(origins));
+      if (!await permissionPromise) return permissionDenied();
+    } catch (error) {
+      if (!isUserGesturePermissionError(error)) {
+        reportSanitizedFailure(warn, 'openai_permission_request', error);
+        return permissionDenied();
+      }
+      const alreadyGranted = await containsPermission();
+      if (alreadyGranted === null) return permissionDenied();
+      if (alreadyGranted === false) {
+        let configSaved = false;
+        try {
+          const area = storageArea ?? getDefaultOpenAIStorageArea();
+          if (area) {
+            await runStorageWriteInOrder(area, () => writeOpenAIConfig(validated.config, area));
+            configSaved = true;
+          }
+        } catch (saveError) {
+          reportSanitizedFailure(warn, 'save_openai_config_before_fallback', saveError);
+        }
+        try {
+          await extraDeps?.openFallback?.();
+        } catch (fallbackError) {
+          reportSanitizedFailure(warn, 'open_settings_window', fallbackError);
+        }
+        const code = 'OPENAI_PERMISSION_NEEDS_GESTURE';
+        return openAIErrorResponse({ code, configSaved, message: formatOpenAIErrorMessage(code, { configSaved }) });
+      }
+    }
+  } else if (await containsPermission() !== true) {
+    return permissionDenied();
+  }
+
+  const result = await testOpenAIConnection(validated.config, {
+    fetchFn: extraDeps?.fetchFn,
+    timeoutMs: extraDeps?.openaiTimeoutMs,
+    warn,
+  });
+  if (!result.ok) return openAIErrorResponse(result.error);
+
+  const area = storageArea ?? getDefaultOpenAIStorageArea();
+  if (!area) throw new Error('Storage area unavailable');
+  await runStorageWriteInOrder(area, () => writeOpenAIConfig(validated.config, area));
+  const { baseUrl, model } = validated.config;
+  return { ok: true, openaiTest: { connected: true, baseUrl, model } };
+}
+
 export async function handleMessage(
   message: unknown,
   storageArea?: StorageAreaLike,
   warn?: BackgroundDeps['warn'],
+  extraDeps?: HandleMessageDeps,
 ): Promise<ExtensionResponse> {
+  let handlingOpenAI = false;
   try {
     if (typeof message !== 'object' || message === null || Array.isArray(message)) {
       return { ok: false, error: 'INVALID_MESSAGE' };
@@ -144,9 +287,32 @@ export async function handleMessage(
       await runStorageWriteInOrder(area, () => writeBatchSize(parsed, area));
       return { ok: true, batchSize: parsed };
     }
+    handlingOpenAI = message.type === 'GET_OPENAI_CONFIG' || message.type === 'SET_OPENAI_CONFIG' ||
+      message.type === 'TEST_OPENAI_CONNECTION';
+    if (message.type === 'GET_OPENAI_CONFIG') {
+      return { ok: true, openaiConfig: await readOpenAIConfig(storageArea) };
+    }
+    if (message.type === 'SET_OPENAI_CONFIG') {
+      const validated = validateOpenAIConfigForSave('config' in message ? message.config : undefined);
+      if (!validated.ok) return openAIErrorResponse(validated.error);
+      const area = storageArea ?? getDefaultOpenAIStorageArea();
+      if (!area) throw new Error('Storage area unavailable');
+      const saved = await runStorageWriteInOrder(area, () => writeOpenAIConfig(validated.config, area));
+      return { ok: true, openaiConfig: saved };
+    }
+    if (message.type === 'TEST_OPENAI_CONNECTION') {
+      return await handleOpenAIConnectionTest(
+        'config' in message ? message.config : undefined,
+        'requestPermission' in message && message.requestPermission === true,
+        storageArea,
+        warn,
+        extraDeps,
+      );
+    }
     return { ok: false, error: 'Unknown message type' };
   } catch (err) {
-    const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
+    const errorName = handlingOpenAI ? safeErrorName(err)
+      : err instanceof Error && err.name ? err.name : 'UnknownError';
     warn?.('[x-auto-translate] background operation failed', { operation: 'handle_message', errorName });
     return { ok: false, error: errorName };
   }
@@ -191,7 +357,7 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
         ? popups?.find((popup) => popup.tabs?.some((tab) => tab.url === popupUrl))
         : popups?.find((popup) => popup.id === fallbackWindowId);
     } catch (err) {
-      reportFailure('find_settings_window', err);
+      reportSanitizedFailure(warn, 'find_settings_window', err);
     }
 
     const targetId = fallbackWindowId ?? existing?.id;
@@ -202,25 +368,32 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
         return;
       } catch (err) {
         fallbackWindowId = undefined;
-        reportFailure('focus_settings_window', err);
+        reportSanitizedFailure(warn, 'focus_settings_window', err);
       }
     }
 
+    let popupHeight = FALLBACK_HEIGHT;
     const position: { left?: number; top?: number } = {};
     try {
       const { left, top, width, height } = await windows.getCurrent();
+      popupHeight = computeFallbackHeight(height);
       if (typeof left === 'number' && Number.isFinite(left) && typeof top === 'number' && Number.isFinite(top) &&
           typeof width === 'number' && Number.isFinite(width) && typeof height === 'number' && Number.isFinite(height)) {
         position.left = Math.round(left + (width - FALLBACK_WIDTH) / 2);
-        position.top = Math.round(top + (height - FALLBACK_HEIGHT) / 2);
+        position.top = Math.round(top + (height - popupHeight) / 2);
       }
     } catch (err) {
-      reportFailure('locate_settings_window', err);
+      reportSanitizedFailure(warn, 'locate_settings_window', err);
     }
     const popup = await windows.create({
-      url: popupUrl, type: 'popup', width: FALLBACK_WIDTH, height: FALLBACK_HEIGHT, focused: true, ...position,
+      url: popupUrl, type: 'popup', width: FALLBACK_WIDTH, height: popupHeight, focused: true, ...position,
     });
     fallbackWindowId = popup?.id;
+  }
+
+  function requestOpenFallback(): Promise<void> {
+    openingFallbackPromise ??= openFallback().finally(() => { openingFallbackPromise = undefined; });
+    return openingFallbackPromise;
   }
 
   async function handleActionClick(tab: ActionTab): Promise<void> {
@@ -232,10 +405,11 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
         reportFailure('toggle_settings_panel', err);
       }
     }
-    openingFallbackPromise ??= openFallback()
-      .catch((err) => reportFailure('open_settings_window', err))
-      .finally(() => { openingFallbackPromise = undefined; });
-    await openingFallbackPromise;
+    try {
+      await requestOpenFallback();
+    } catch (err) {
+      reportSanitizedFailure(warn, 'open_settings_window', err);
+    }
   }
 
   action?.onClicked?.addListener(handleActionClick);
@@ -247,8 +421,14 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
   alarms?.onAlarm.addListener((alarm) => {
     if (alarm.name === CACHE_CLEANUP_ALARM_NAME) cleanCache();
   });
+  const messageDeps: HandleMessageDeps = {
+    ...('permissions' in deps ? { permissions: deps.permissions } : {}),
+    fetchFn: deps.fetchFn,
+    openaiTimeoutMs: deps.openaiTimeoutMs,
+    openFallback: requestOpenFallback,
+  };
   runtime?.onMessage.addListener((message: ExtensionMessage, _sender: unknown, sendResponse: (response: ExtensionResponse) => void) => {
-    void handleMessage(message, deps.storageArea, warn).then(sendResponse);
+    void handleMessage(message, deps.storageArea, warn, messageDeps).then(sendResponse);
     return true;
   });
 }

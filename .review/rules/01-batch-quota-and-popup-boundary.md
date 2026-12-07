@@ -21,7 +21,7 @@ trigger_paths: ["src/content/**", "src/shared/storage.ts", "src/shared/messages.
 5. **设置面板范围防火墙与安全边界**：
    - **PRD 永久禁区**：检查 `src/popup/*`、`src/content/settings-modal.ts` 与 `manifest.json`，严禁引入翻译源切换、展示模式切换、缓存时长调整或手动清空缓存按钮、目标语言选择、自定义提示词/风格、博主黑白名单、字数/费用统计、自定义译文字体配色、独立完整设置页入口（含 `options_page`/`options_ui`）、外部 `http(s)://` 字体/样式/脚本或 `innerHTML`。
    - **允许的已确认能力**：允许设置面板包含已定稿的 **总开关**、**每批最大翻译条数** 与 **离线语言包**（常用语种下拉 + 状态 + 下载按钮 + 实时进度条），以及移除 `action.default_popup` 以支持 `x.com` 页内居中 Shadow DOM 模态卡片与非 X 页居中独立小窗兜底（不因页内设置卡片/独立小窗兜底新增额外权限）。
-   - **阶段门控项**：仅当本次审查意图锚点或工单未纳入 OpenAI 兼容模型配置时，不得提前引入第 4 块 OpenAI 配置区；Wave 3 正式纳入后放行。
+   - **阶段门控项**：仅当本次审查意图锚点或工单未纳入 OpenAI 兼容模型配置时，不得提前引入第 4 块 OpenAI 配置区；Wave 3 正式纳入后放行，第 4 块细则与 `optional_host_permissions` 由 `openai-config-and-permission-guard` 核查。
 
 ## 不查什么（防误报）
 - 不要求在未认领对应波次需求的改动中提前实现 Chrome 内置离线翻译兜底、OpenAI 兼容模型配置与「大模型重翻」、折叠帖原地自动展开或 X Article 长文手动按钮。
@@ -29,6 +29,7 @@ trigger_paths: ["src/content/**", "src/shared/storage.ts", "src/shared/messages.
 - 阅读页→阅读页 SPA 切页时保留 `observedArticles`（防旧页未卸载节点重新入队）属既有设计规则，不按“未重置观察集”报错。
 - 弹窗使用 `type="text" inputmode="numeric"` 属刻意规避原生 `type="number"` 吞掉字母与科学计数法的行为，不按“应改用 `type="number"`”报错。
 - 当前批次尚未有任何帖子消耗新翻名额时，用新读到或更新的合法 `batchSize` 初始化该批上限，不视为“回溯修改已开始批次”。
+- Base URL 输入框静态示例文案 `placeholder="https://api.openai.com/v1"` 不视为外部网络资源引用。
 
 ## 严重级别
 - `high`：缓存命中、同 `tweetId` 重挂载/重复节点或手动入口错误扣减自动配额；非法 `batchSize` 被写入覆盖旧值；虚拟列表快滚卸载或跳过尾部导致永久死锁；小批量首屏静止无限连环续翻；设置面板并发写乱序导致旧合法值后落盘覆盖新值；新增事件监听器未卸载泄漏；设置面板（含页内居中卡片与独立小窗）使用 `innerHTML`。

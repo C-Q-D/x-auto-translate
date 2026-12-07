@@ -1614,7 +1614,7 @@ test('non-X fallback creates one centered popup on concurrent clicks and forgets
   click(outsideX);
   click(outsideX);
   await settle();
-  assert.deepEqual(created, [{ url: popupUrl, type: 'popup', left: -344, top: -299, width: 388, height: 500, focused: true }]);
+  assert.deepEqual(created, [{ url: popupUrl, type: 'popup', left: -344, top: -368, width: 388, height: 637, focused: true }]);
   opening.resolve({ id: 91 });
   await settle();
 
@@ -1660,7 +1660,7 @@ test('action rediscovers a popup, recovers after message and focus errors, and s
   assert.equal(created.length, 0);
   click({ url: 'https://example.com/' });
   await settle();
-  assert.deepEqual(created, [{ url: popupUrl, type: 'popup', width: 388, height: 500, focused: true }]);
+  assert.deepEqual(created, [{ url: popupUrl, type: 'popup', width: 388, height: 700, focused: true }]);
   assert.deepEqual(warn, [
     { operation: 'toggle_settings_panel', errorName: 'TypeError' },
     { operation: 'focus_settings_window', errorName: 'RangeError' },
