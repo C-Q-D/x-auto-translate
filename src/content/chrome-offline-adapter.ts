@@ -17,8 +17,8 @@ import type {
   OfflinePackState,
 } from '../shared/offline-languages.ts';
 import { cleanLanguageText, countLanguageScripts, PLAIN_SOURCE_TOKEN } from './extractor.ts';
-import { extractSourceDomSegments, safeEncodeURIComponent } from './format-guard.ts';
-import type { OriginalAnchor, SourceDomSegment } from './format-guard.ts';
+import { createTranslatedPostBuilder, extractSourceDomSegments } from './format-guard.ts';
+import type { SourceDomSegment } from './format-guard.ts';
 
 export const DEFAULT_OFFLINE_TRANSLATE_TIMEOUT_MS = 15_000;
 export const DEFAULT_OFFLINE_DOWNLOAD_WAIT_MS = 45_000;
@@ -205,14 +205,6 @@ function safeDestroy(instance: { destroy?(): void } | null): boolean {
   } catch {
     return false;
   }
-}
-
-function anchorToken(anchor: OriginalAnchor): string | null {
-  const prefix = anchor.kind === 'mention' ? /^[@＠]/ : /^[#＃]/;
-  if (anchor.kind === 'url' || !prefix.test(anchor.label)) return null;
-  const stripped = anchor.label.slice(1);
-  if (!stripped || stripped.toLowerCase() !== anchor.normalizedKey.slice(anchor.kind.length + 1)) return null;
-  return safeEncodeURIComponent(stripped) === null ? null : stripped;
 }
 
 export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}): ChromeOfflineAdapter {
@@ -475,42 +467,25 @@ export function createChromeOfflineAdapter(deps: ChromeOfflineAdapterDeps = {}):
         return fail('CHROME_OFFLINE_UNAVAILABLE', lang);
       }
       const translator = await acquireTranslator(lang, signal, gen);
-      const entities: TranslatedPost['entities'] = { urls: [], userMentions: [], hashtags: [] };
-      const outputParts: string[] = [];
-      let codePointCursor = 0;
-
-      function append(piece: string): [number, number] {
-        const start = codePointCursor;
-        outputParts.push(piece);
-        codePointCursor += Array.from(piece).length;
-        return [start, codePointCursor];
-      }
+      const builder = createTranslatedPostBuilder(request.tweetId);
 
       for (const segment of pieces) {
         if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
         if (segment.type === 'newline') {
-          append(segment.text);
+          builder.appendText(segment.text);
         } else if (segment.type === 'anchor') {
-          const { anchor } = segment;
-          const token = anchorToken(anchor);
-          if (anchor.kind === 'mention' && token !== null) {
-            entities.userMentions.push({ indices: append(anchor.label), screenName: token });
-          } else if (anchor.kind === 'hashtag' && token !== null) {
-            entities.hashtags.push({ indices: append(anchor.label), text: token });
-          } else {
-            entities.urls.push({ indices: append(anchor.href), url: anchor.href, displayUrl: anchor.label });
-          }
+          builder.appendAnchor(segment.anchor);
         } else if (!segment.protected && canTranslate(segment.text, lang)) {
           const start = segment.text.length - segment.text.trimStart().length;
           const end = segment.text.trimEnd().length;
           const core = segment.text.slice(start, end);
-          append(segment.text.slice(0, start) + await translateLine(translator, core, signal) + segment.text.slice(end));
+          builder.appendText(segment.text.slice(0, start) + await translateLine(translator, core, signal) + segment.text.slice(end));
         } else {
-          append(segment.text);
+          builder.appendText(segment.text);
         }
       }
       if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
-      return okResult({ tweetId: request.tweetId, text: outputParts.join(''), entities });
+      return okResult(builder.build());
     } catch (error) {
       if (signal.aborted || gen !== stopGeneration) return fail('CANCELLED');
       if (error instanceof WaitInterrupted) return fail(error.code, sourceLanguage ?? undefined, error.offlineStage);

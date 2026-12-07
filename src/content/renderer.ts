@@ -1,7 +1,23 @@
-import type { StructuredError, TranslatedPost } from '../shared/errors.ts';
+import type { CacheTier } from '../shared/cache.ts';
+import type { OpenAIError, StructuredError, TranslatedPost } from '../shared/errors.ts';
+import { formatOpenAIErrorMessage } from '../shared/errors.ts';
 import { buildProtectedTranslationBody } from './format-guard.ts';
 
 export { sanitizeHref } from './format-guard.ts';
+
+export interface MountTranslationOptions {
+  tier?: CacheTier;
+  onLlmRetranslate?: () => void;
+}
+
+export interface MountErrorStateOptions {
+  onLlmRetranslate?: () => void;
+}
+
+export type LlmInlineStatus =
+  | { kind: 'loading' }
+  | { kind: 'hint'; message: string }
+  | { kind: 'error'; message: string; onRetry: () => void };
 
 const ERROR_MESSAGES: Record<StructuredError['code'], string> = {
   X_NATIVE_RATE_LIMITED: '翻译暂时受限',
@@ -17,6 +33,59 @@ const ERROR_MESSAGES: Record<StructuredError['code'], string> = {
 
 export function formatErrorMessage(error: StructuredError): string {
   return ERROR_MESSAGES[error.code];
+}
+
+export function formatOpenAIInlineError(error: OpenAIError): { kind: 'hint' | 'error'; message: string } {
+  if (error.code === 'OPENAI_NOT_CONFIGURED') {
+    return { kind: 'hint', message: '未配置模型，请点击扩展图标完成配置' };
+  }
+  if (error.code === 'OPENAI_PERMISSION_DENIED') {
+    return { kind: 'hint', message: '尚未授权该模型域名，请打开扩展面板点「测试连接」完成授权' };
+  }
+  return {
+    kind: 'error',
+    message: formatOpenAIErrorMessage(
+      error.code,
+      error.httpStatus !== undefined ? { httpStatus: error.httpStatus } : undefined,
+    ),
+  };
+}
+
+function createInlineActionButton(
+  doc: Document,
+  label: string,
+  dataAttr: string,
+  onClick: () => void,
+): HTMLButtonElement {
+  const button = doc.createElement('button');
+  button.type = 'button';
+  button.setAttribute(dataAttr, 'true');
+  button.textContent = label;
+  button.style.background = 'transparent';
+  button.style.border = 'none';
+  button.style.padding = '0';
+  button.style.cursor = 'pointer';
+  button.style.fontSize = '12px';
+  button.style.color = 'rgb(29, 155, 240)';
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    event.preventDefault();
+    onClick();
+  });
+  return button;
+}
+
+const LLM_ACTION_BUTTON_SELECTOR = '[data-xat-llm-retranslate="true"], [data-xat-retry="true"]';
+const LLM_STATUS_SELECTOR = '[data-xat-llm-status]';
+const LLM_LOADING_STATUS_SELECTOR = '[data-xat-root] [data-xat-llm-status="loading"]';
+
+function setLlmActionButtonsDisabled(root: Element, disabled: boolean): void {
+  const buttons = Array.from(root.querySelectorAll(LLM_ACTION_BUTTON_SELECTOR)) as HTMLButtonElement[];
+  for (const button of buttons) {
+    button.disabled = disabled;
+    button.style.opacity = disabled ? '0.5' : '';
+    button.style.cursor = disabled ? 'default' : 'pointer';
+  }
 }
 
 function createRoot(textEl: HTMLElement, tweetId: string, state: 'translated' | 'loading' | 'failed'): HTMLElement {
@@ -60,32 +129,34 @@ export function mountErrorState(
   tweetId: string,
   error: StructuredError,
   onRetry: () => void,
+  options?: MountErrorStateOptions,
 ): HTMLElement {
+  const doc = textEl.ownerDocument;
   const root = createRoot(textEl, tweetId, 'failed');
   root.style.display = 'flex';
-  root.style.alignItems = 'center';
-  root.style.gap = '8px';
+  root.style.flexDirection = 'column';
+  root.style.alignItems = 'flex-start';
+  root.style.gap = '2px';
 
-  const status = textEl.ownerDocument.createElement('span');
+  const failedRow = doc.createElement('div');
+  failedRow.setAttribute('data-xat-failed-row', 'true');
+  failedRow.style.display = 'flex';
+  failedRow.style.alignItems = 'center';
+  failedRow.style.gap = '8px';
+  failedRow.style.flexWrap = 'wrap';
+
+  const status = doc.createElement('span');
   status.setAttribute('data-xat-status', 'failed');
   status.style.color = 'rgb(244, 33, 46)';
   status.textContent = formatErrorMessage(error);
-  const retry = textEl.ownerDocument.createElement('button');
-  retry.type = 'button';
-  retry.setAttribute('data-xat-retry', 'true');
-  retry.textContent = '重试';
-  retry.style.background = 'transparent';
-  retry.style.border = 'none';
-  retry.style.padding = '0';
-  retry.style.cursor = 'pointer';
-  retry.style.fontSize = '12px';
-  retry.style.color = 'rgb(29, 155, 240)';
-  retry.addEventListener('click', (event) => {
-    event.stopPropagation();
-    event.preventDefault();
-    onRetry();
-  });
-  root.append(status, retry);
+  const retry = createInlineActionButton(doc, '重试', 'data-xat-retry', onRetry);
+  failedRow.append(status, retry);
+  if (options?.onLlmRetranslate) {
+    failedRow.appendChild(
+      createInlineActionButton(doc, '大模型重翻', 'data-xat-llm-retranslate', options.onLlmRetranslate),
+    );
+  }
+  root.appendChild(failedRow);
   return replaceRoot(textEl, root);
 }
 
@@ -100,9 +171,14 @@ export function clearAllLoadingStates(root: ParentNode = document): void {
   for (const loading of root.querySelectorAll(LOADING_SELECTOR)) loading.remove();
 }
 
-export function mountTranslation(textEl: HTMLElement, translated: TranslatedPost): HTMLElement {
+export function mountTranslation(
+  textEl: HTMLElement,
+  translated: TranslatedPost,
+  options?: MountTranslationOptions,
+): HTMLElement {
   const doc = textEl.ownerDocument;
   const root = createRoot(textEl, translated.tweetId, 'translated');
+  root.setAttribute('data-xat-tier', options?.tier ?? 'free');
   const bodyEl = buildProtectedTranslationBody(doc, textEl, translated);
   root.appendChild(bodyEl);
 
@@ -141,6 +217,11 @@ export function mountTranslation(textEl: HTMLElement, translated: TranslatedPost
   });
 
   controls.appendChild(toggleBtn);
+  if (options?.onLlmRetranslate) {
+    controls.appendChild(
+      createInlineActionButton(doc, '大模型重翻', 'data-xat-llm-retranslate', options.onLlmRetranslate),
+    );
+  }
   root.appendChild(controls);
 
   replaceRoot(textEl, root);
@@ -151,6 +232,85 @@ export function mountTranslation(textEl: HTMLElement, translated: TranslatedPost
   textEl.style.display = 'none';
 
   return root;
+}
+
+export function setLlmInlineStatus(
+  textEl: HTMLElement,
+  tweetId: string,
+  status: LlmInlineStatus,
+): HTMLElement | null {
+  const sibling = textEl.nextElementSibling;
+  if (!sibling || sibling.getAttribute('data-xat-root') !== tweetId) return null;
+  const state = sibling.getAttribute('data-xat-state');
+  if (state !== 'translated' && state !== 'failed') return null;
+
+  for (const existing of Array.from(sibling.querySelectorAll(LLM_STATUS_SELECTOR))) {
+    existing.remove();
+  }
+
+  const doc = textEl.ownerDocument;
+  const row = doc.createElement('div');
+  row.setAttribute('data-xat-llm-status', status.kind);
+  row.setAttribute('role', 'status');
+  row.setAttribute('aria-live', 'polite');
+  row.style.fontSize = '12px';
+  row.style.display = 'flex';
+  row.style.alignItems = 'center';
+  row.style.gap = '8px';
+  row.style.flexWrap = 'wrap';
+  row.style.marginTop = '2px';
+
+  const messageEl = doc.createElement('span');
+  messageEl.setAttribute('data-xat-llm-message', 'true');
+
+  if (status.kind === 'loading') {
+    const color = 'rgb(113, 118, 123)';
+    row.style.color = color;
+    messageEl.style.color = color;
+    messageEl.textContent = '大模型翻译中…';
+    row.appendChild(messageEl);
+    setLlmActionButtonsDisabled(sibling, true);
+  } else if (status.kind === 'hint') {
+    const color = 'rgb(113, 118, 123)';
+    row.style.color = color;
+    messageEl.style.color = color;
+    messageEl.textContent = status.message;
+    row.appendChild(messageEl);
+    setLlmActionButtonsDisabled(sibling, false);
+  } else {
+    const color = 'rgb(244, 33, 46)';
+    row.style.color = color;
+    messageEl.style.color = color;
+    messageEl.textContent = status.message;
+    const retryBtn = createInlineActionButton(doc, '重试', 'data-xat-llm-retry', status.onRetry);
+    row.append(messageEl, retryBtn);
+    setLlmActionButtonsDisabled(sibling, false);
+  }
+
+  sibling.appendChild(row);
+  return row;
+}
+
+export function clearLlmInlineStatus(textEl: HTMLElement, tweetId?: string): void {
+  const sibling = textEl.nextElementSibling;
+  if (!sibling?.hasAttribute('data-xat-root')) return;
+  if (tweetId !== undefined && sibling.getAttribute('data-xat-root') !== tweetId) return;
+
+  for (const existing of Array.from(sibling.querySelectorAll(LLM_STATUS_SELECTOR))) {
+    existing.remove();
+  }
+  setLlmActionButtonsDisabled(sibling, false);
+}
+
+export function clearAllLlmLoadingStates(root: ParentNode = document): void {
+  const loadingRows = Array.from(root.querySelectorAll(LLM_LOADING_STATUS_SELECTOR));
+  for (const loadingRow of loadingRows) {
+    const xatRoot = loadingRow.closest('[data-xat-root]');
+    if (xatRoot) {
+      setLlmActionButtonsDisabled(xatRoot, false);
+    }
+    loadingRow.remove();
+  }
 }
 
 export function restoreAllTranslations(root: ParentNode = document): void {

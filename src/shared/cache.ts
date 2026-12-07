@@ -165,10 +165,9 @@ export function isSourceCompatible(entry: TranslationCacheEntry, current: Source
 
 export function preservesFullTranslation(
   existing: TranslationCacheEntry,
-  incoming: Pick<TranslationCacheEntry, 'tier' | 'provider' | 'sourceTruncated'>,
+  incoming: Pick<TranslationCacheEntry, 'provider' | 'sourceTruncated'>,
 ): boolean {
-  return !existing.sourceTruncated && incoming.sourceTruncated &&
-    incoming.tier === 'free' && incoming.provider !== 'x-native';
+  return !existing.sourceTruncated && incoming.sourceTruncated && incoming.provider !== 'x-native';
 }
 
 function emptyCleanupResult(): CacheCleanupResult {

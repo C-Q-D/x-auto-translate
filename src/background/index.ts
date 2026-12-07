@@ -28,7 +28,7 @@ import {
   writeStorage,
 } from '../shared/storage.ts';
 import type { StorageAreaLike } from '../shared/storage.ts';
-import { testOpenAIConnection } from './openai-client.ts';
+import { OPENAI_TRANSLATE_TIMEOUT_MS, testOpenAIConnection, translateWithOpenAI } from './openai-client.ts';
 
 export interface AlarmLike {
   name: string;
@@ -76,11 +76,18 @@ export interface PermissionsApiLike {
   request(permissions: { origins: string[] }): Promise<boolean>;
 }
 
+export interface MessageSenderLike {
+  tab?: { id?: number };
+}
+
 export interface HandleMessageDeps {
   permissions?: PermissionsApiLike | null;
   fetchFn?: typeof fetch;
   openaiTimeoutMs?: number;
+  openaiTranslateTimeoutMs?: number;
   openFallback?: () => Promise<void>;
+  sender?: MessageSenderLike;
+  activeOpenAIRequests?: Map<string, AbortController>;
 }
 
 export interface BackgroundDeps {
@@ -90,8 +97,12 @@ export interface BackgroundDeps {
   permissions?: PermissionsApiLike | null;
   fetchFn?: typeof fetch;
   openaiTimeoutMs?: number;
+  openaiTranslateTimeoutMs?: number;
   action?: { onClicked?: { addListener(callback: (tab: ActionTab) => void): void } };
-  tabs?: { sendMessage(tabId: number, message: ContentCommandMessage): Promise<unknown> };
+  tabs?: {
+    sendMessage(tabId: number, message: ContentCommandMessage): Promise<unknown>;
+    onRemoved?: { addListener(callback: (tabId: number) => void): void };
+  };
   windows?: {
     create(options: {
       url: string; type: 'popup'; width: number; height: number; focused: boolean; left?: number; top?: number;
@@ -125,6 +136,7 @@ export function isSupportedXUrl(url: string | undefined): boolean {
 const storageWriteTails = new WeakMap<StorageAreaLike, Promise<void>>();
 const openAIConfigArrivalSeq = new WeakMap<StorageAreaLike, number>();
 const openAIConfigCommittedSeq = new WeakMap<StorageAreaLike, number>();
+const defaultActiveOpenAIRequests = new Map<string, AbortController>();
 
 function runStorageWriteInOrder<T>(area: StorageAreaLike, write: () => Promise<T>): Promise<T> {
   const result = (storageWriteTails.get(area) ?? Promise.resolve()).then(write);
@@ -203,6 +215,44 @@ function reportSanitizedFailure(warn: BackgroundDeps['warn'], operation: string,
   return errorName;
 }
 
+function resolvePermissions(deps?: HandleMessageDeps): PermissionsApiLike | null | undefined {
+  return deps && 'permissions' in deps
+    ? deps.permissions
+    : (typeof chrome === 'undefined' ? null : chrome.permissions);
+}
+
+async function checkOriginPermission(
+  permissions: PermissionsApiLike | null | undefined,
+  originPattern: string,
+  warn?: BackgroundDeps['warn'],
+): Promise<boolean | null> {
+  if (permissions == null) return false;
+  try {
+    return await permissions.contains({ origins: [originPattern] });
+  } catch (error) {
+    reportSanitizedFailure(warn, 'openai_permission_contains', error);
+    return null;
+  }
+}
+
+function isMessageSender(sender: unknown): sender is MessageSenderLike {
+  return typeof sender === 'object' && sender !== null && 'tab' in sender &&
+    typeof sender.tab === 'object' && sender.tab !== null && 'id' in sender.tab && typeof sender.tab.id === 'number';
+}
+
+function cancelTabOpenAIRequests(requests: Map<string, AbortController>, tabId: number): void {
+  const prefix = `${tabId}:`;
+  for (const [key, controller] of requests) {
+    if (!key.startsWith(prefix)) continue;
+    requests.delete(key);
+    controller.abort();
+  }
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 async function handleOpenAIConnectionTest(
   input: unknown,
   requestPermission: boolean,
@@ -215,20 +265,9 @@ async function handleOpenAIConnectionTest(
 
   const versionArea = storageArea ?? getDefaultOpenAIStorageArea();
   const testSeq = versionArea ? allocateOpenAIConfigSeq(versionArea) : 0;
-  const permissions = extraDeps && 'permissions' in extraDeps
-    ? extraDeps.permissions
-    : (typeof chrome === 'undefined' ? null : (chrome.permissions ?? null));
+  const permissions = resolvePermissions(extraDeps);
   if (!permissions) return permissionDenied();
   const origins = { origins: [validated.originPattern] };
-
-  const containsPermission = async (): Promise<boolean | null> => {
-    try {
-      return await permissions.contains(origins);
-    } catch (error) {
-      reportSanitizedFailure(warn, 'openai_permission_contains', error);
-      return null;
-    }
-  };
 
   if (requestPermission) {
     try {
@@ -240,7 +279,7 @@ async function handleOpenAIConnectionTest(
         reportSanitizedFailure(warn, 'openai_permission_request', error);
         return permissionDenied();
       }
-      const alreadyGranted = await containsPermission();
+      const alreadyGranted = await checkOriginPermission(permissions, validated.originPattern, warn);
       if (alreadyGranted === null) return permissionDenied();
       if (alreadyGranted === false) {
         let configSaved = false;
@@ -273,7 +312,7 @@ async function handleOpenAIConnectionTest(
         });
       }
     }
-  } else if (await containsPermission() !== true) {
+  } else if (await checkOriginPermission(permissions, validated.originPattern, warn) !== true) {
     return permissionDenied();
   }
 
@@ -334,7 +373,8 @@ export async function handleMessage(
       return { ok: true, batchSize: parsed };
     }
     handlingOpenAI = message.type === 'GET_OPENAI_CONFIG' || message.type === 'SET_OPENAI_CONFIG' ||
-      message.type === 'TEST_OPENAI_CONNECTION';
+      message.type === 'TEST_OPENAI_CONNECTION' || message.type === 'TRANSLATE_WITH_OPENAI' ||
+      message.type === 'CANCEL_OPENAI_REQUEST';
     if (message.type === 'GET_OPENAI_CONFIG') {
       operation = 'get_openai_config';
       return { ok: true, openaiConfig: await readOpenAIConfig(storageArea) };
@@ -362,6 +402,65 @@ export async function handleMessage(
         extraDeps,
       );
     }
+    if (message.type === 'TRANSLATE_WITH_OPENAI' || message.type === 'CANCEL_OPENAI_REQUEST') {
+      if (!('requestId' in message) || !isNonBlankString(message.requestId)) {
+        return { ok: false, error: 'INVALID_MESSAGE' };
+      }
+      const tabId = extraDeps?.sender?.tab?.id;
+      const key = `${typeof tabId === 'number' ? tabId : 'unknown'}:${message.requestId}`;
+      const requests = extraDeps?.activeOpenAIRequests ?? defaultActiveOpenAIRequests;
+      if (message.type === 'CANCEL_OPENAI_REQUEST') {
+        operation = 'cancel_openai_request';
+        const controller = requests.get(key);
+        if (!controller) return { ok: true, cancelled: false };
+        requests.delete(key);
+        controller.abort();
+        return { ok: true, cancelled: true };
+      }
+
+      operation = 'translate_with_openai';
+      if (!('tweetId' in message) || !isNonBlankString(message.tweetId) ||
+          !('encodedText' in message) || !isNonBlankString(message.encodedText)) {
+        return { ok: false, error: 'INVALID_MESSAGE' };
+      }
+      const { tweetId, encodedText } = message;
+      const controller = new AbortController();
+      requests.get(key)?.abort();
+      requests.set(key, controller);
+      const cancelledResponse = () => openAIErrorResponse({
+        code: 'OPENAI_CANCELLED', message: formatOpenAIErrorMessage('OPENAI_CANCELLED'),
+      });
+      try {
+        const stored = await readOpenAIConfig(storageArea);
+        if (controller.signal.aborted) return cancelledResponse();
+        const validated = validateOpenAIConfigForTest(stored);
+        if (!validated.ok) {
+          const { code } = validated.error;
+          return openAIErrorResponse(code === 'OPENAI_NOT_CONFIGURED'
+            ? { code, message: formatOpenAIErrorMessage(code) }
+            : validated.error);
+        }
+        const permitted = await checkOriginPermission(resolvePermissions(extraDeps), validated.originPattern, warn);
+        if (controller.signal.aborted) return cancelledResponse();
+        if (permitted !== true) {
+          return openAIErrorResponse({
+            code: 'OPENAI_PERMISSION_DENIED',
+            message: '尚未授权该模型域名，请打开扩展面板点「测试连接」完成授权',
+          });
+        }
+        const result = await translateWithOpenAI(validated.config, encodedText, {
+          fetchFn: extraDeps?.fetchFn,
+          timeoutMs: extraDeps?.openaiTranslateTimeoutMs ?? OPENAI_TRANSLATE_TIMEOUT_MS,
+          signal: controller.signal,
+          warn,
+        });
+        return result.ok
+          ? { ok: true, openaiTranslation: { tweetId, content: result.data.content } }
+          : openAIErrorResponse(result.error);
+      } finally {
+        if (requests.get(key) === controller) requests.delete(key);
+      }
+    }
     return { ok: false, error: 'Unknown message type' };
   } catch (err) {
     const errorName = handlingOpenAI ? safeErrorName(err)
@@ -380,6 +479,7 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
   const windows = deps.windows ?? api?.windows;
   const cacheStore = deps.cacheStore ?? createPersistentTranslationCache();
   const warn = deps.warn ?? console.warn;
+  const activeOpenAIRequests = new Map<string, AbortController>();
   let fallbackWindowId: number | undefined;
   let openingFallbackPromise: Promise<void> | undefined;
 
@@ -465,6 +565,7 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
   }
 
   action?.onClicked?.addListener(handleActionClick);
+  tabs?.onRemoved?.addListener((tabId) => cancelTabOpenAIRequests(activeOpenAIRequests, tabId));
   windows?.onRemoved?.addListener((id) => {
     if (id === fallbackWindowId) fallbackWindowId = undefined;
   });
@@ -477,10 +578,14 @@ export function registerBackgroundListeners(deps: BackgroundDeps = {}): void {
     ...('permissions' in deps ? { permissions: deps.permissions } : {}),
     fetchFn: deps.fetchFn,
     openaiTimeoutMs: deps.openaiTimeoutMs,
+    openaiTranslateTimeoutMs: deps.openaiTranslateTimeoutMs,
+    activeOpenAIRequests,
     openFallback: requestOpenFallback,
   };
-  runtime?.onMessage.addListener((message: ExtensionMessage, _sender: unknown, sendResponse: (response: ExtensionResponse) => void) => {
-    void handleMessage(message, deps.storageArea, warn, messageDeps).then(sendResponse);
+  runtime?.onMessage.addListener((message: ExtensionMessage, sender: unknown, sendResponse: (response: ExtensionResponse) => void) => {
+    void handleMessage(message, deps.storageArea, warn, {
+      ...messageDeps, sender: isMessageSender(sender) ? sender : undefined,
+    }).then(sendResponse);
     return true;
   });
 }

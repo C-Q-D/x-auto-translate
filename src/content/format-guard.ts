@@ -16,6 +16,12 @@ export interface OriginalAnchor extends SanitizedHref {
   matchTokens: string[];
 }
 
+export interface TranslatedPostBuilder {
+  appendText(piece: string): [number, number];
+  appendAnchor(anchor: OriginalAnchor): void;
+  build(): TranslatedPost;
+}
+
 export interface OriginalEmoji {
   alt: string;
   normalizedAlt: string;
@@ -79,6 +85,44 @@ export function safeEncodeURIComponent(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function anchorToken(anchor: OriginalAnchor): string | null {
+  const prefix = anchor.kind === 'mention' ? /^[@＠]/ : /^[#＃]/;
+  if (anchor.kind === 'url' || !prefix.test(anchor.label)) return null;
+  const stripped = anchor.label.slice(1);
+  if (!stripped || stripped.toLowerCase() !== anchor.normalizedKey.slice(anchor.kind.length + 1)) return null;
+  return safeEncodeURIComponent(stripped) === null ? null : stripped;
+}
+
+export function createTranslatedPostBuilder(tweetId: string): TranslatedPostBuilder {
+  const entities: TranslatedPost['entities'] = { urls: [], userMentions: [], hashtags: [] };
+  const outputParts: string[] = [];
+  let codePointCursor = 0;
+
+  function appendText(piece: string): [number, number] {
+    const start = codePointCursor;
+    outputParts.push(piece);
+    codePointCursor += Array.from(piece).length;
+    return [start, codePointCursor];
+  }
+
+  return {
+    appendText,
+    appendAnchor(anchor) {
+      const token = anchorToken(anchor);
+      if (anchor.kind === 'mention' && token !== null) {
+        entities.userMentions.push({ indices: appendText(anchor.label), screenName: token });
+      } else if (anchor.kind === 'hashtag' && token !== null) {
+        entities.hashtags.push({ indices: appendText(anchor.label), text: token });
+      } else {
+        entities.urls.push({ indices: appendText(anchor.href), url: anchor.href, displayUrl: anchor.label });
+      }
+    },
+    build() {
+      return { tweetId, text: outputParts.join(''), entities };
+    },
+  };
 }
 
 export function decodePathPart(value: string): string {
