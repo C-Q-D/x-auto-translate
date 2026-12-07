@@ -246,6 +246,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   const queuedScanLookups = new Map<string, CacheLookup>();
   let mountedCacheMeta = new WeakMap<HTMLElement, TranslationCacheEntry>();
   const rootOwnerTextEl = new WeakMap<Element, HTMLElement>();
+  let mountedArticleRoots = new WeakMap<Element, { textEl: HTMLElement; root: Element; routeKey: string }>();
   const llmStatusOwner = new WeakMap<Element, PendingLlmRequest>();
   let pendingMountFrames = new WeakSet<HTMLElement>();
   let observedArticles = new WeakSet<Element>();
@@ -362,7 +363,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   }
 
   function clearTargetLoading(tweetId: string, textEl: HTMLElement): void {
-    if (textEl.nextElementSibling?.getAttribute('data-xat-root') === tweetId) clearLoadingState(textEl);
+    const root = textEl.nextElementSibling;
+    if (root?.getAttribute('data-xat-root') === tweetId && !llmStatusOwner.has(root)) clearLoadingState(textEl);
   }
 
   function hasAttemptedExpand(article: Element, tweetId: string): boolean {
@@ -399,23 +401,28 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     textEl.removeAttribute('data-xat-prev-display');
   }
 
-  function removeStaleTranslationRoot(textEl: HTMLElement): boolean {
+  function removeStaleTranslationRoot(article: Element, textEl: HTMLElement): Element | undefined {
     const root = textEl.nextElementSibling;
-    if (!root) return false;
+    if (!root) return;
     const owner = rootOwnerTextEl.get(root);
-    if (!owner || owner === textEl) return false;
+    if (!owner || owner === textEl) return;
     const pending = pendingExpands.get(root.getAttribute('data-xat-root') ?? '');
-    if (pending?.mode === 'cache-hit' && pending.textEl === owner &&
-        pending.article === textEl.closest(ARTICLE_SELECTOR)) return false;
+    if (pending?.mode === 'cache-hit' && pending.textEl === owner && pending.article === article) return;
     root.remove();
-    restoreHiddenTextEl(owner);
-    return true;
+    if (owner.hasAttribute('data-xat-hidden')) restoreHiddenTextEl(owner);
+    if (mountedArticleRoots.get(article)?.root === root) mountedArticleRoots.delete(article);
+    return root;
+  }
+
+  function isShowingOriginal(root?: Element): boolean {
+    return root?.getAttribute('data-xat-state') === 'translated' &&
+      root.querySelector<HTMLElement>('[data-xat-body]')?.style.display === 'none';
   }
 
   function clearArticleRoots(article: Element, tweetId: string, textEl: HTMLElement, onlyLoading: boolean): void {
     for (const root of article.querySelectorAll('[data-xat-root]')) {
       if (root.getAttribute('data-xat-root') === tweetId &&
-          (!onlyLoading || root.getAttribute('data-xat-state') === 'loading')) root.remove();
+          (!onlyLoading || (root.getAttribute('data-xat-state') === 'loading' && !llmStatusOwner.has(root)))) root.remove();
     }
     if (onlyLoading) {
       clearTargetLoading(tweetId, textEl);
@@ -503,8 +510,13 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (mode === 'admit') syncQueueCapacity();
     observer = createMutationObserver(() => {
       if (settled) return;
-      if (!isCurrentRun(runGeneration) || !article.isConnected) {
+      if (!isCurrentRun(runGeneration)) {
         entry.cancel();
+        return;
+      }
+      if (!article.isConnected) {
+        if (mode === 'admit') finish('recycled');
+        else entry.cancel();
         return;
       }
       const state = isArticleExpanded(article, tweetId);
@@ -529,7 +541,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       tier: entry.tier,
       onLlmRetranslate: () => retranslateWithLlm(entry.tweetId, textEl),
     });
-    rootOwnerTextEl.set(root, textEl);
+    rememberMountedRoot(textEl, root);
     mountedCacheMeta.set(textEl, entry);
     const pending = pendingLlmTargets.get(entry.tweetId);
     if (pending?.targets.has(textEl)) showLlmLoading(textEl, pending);
@@ -537,28 +549,42 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   }
 
   function mountFailedEntry(textEl: HTMLElement, tweetId: string, error: StructuredError, sourceHash: string): void {
-    mountErrorState(textEl, tweetId, error, () => retryTweet(tweetId, textEl, error, sourceHash), {
+    const root = mountErrorState(textEl, tweetId, error, () => retryTweet(tweetId, textEl, error, sourceHash), {
       onLlmRetranslate: () => retranslateWithLlm(tweetId, textEl, { error, sourceHash }),
     });
+    rememberMountedRoot(textEl, root);
   }
 
-  function mountCachedTranslation(textEl: HTMLElement, cached: TranslationCacheEntry): void {
+  function rememberMountedRoot(textEl: HTMLElement, root: Element): void {
+    rootOwnerTextEl.set(root, textEl);
+    const article = textEl.closest(ARTICLE_SELECTOR);
+    if (article) mountedArticleRoots.set(article, { textEl, root, routeKey: currentRouteKey });
+  }
+
+  function mountCachedTranslation(textEl: HTMLElement, cached: TranslationCacheEntry, showOriginal = false): void {
     const scheduled = pendingMountFrames;
     if (scheduled.has(textEl)) return;
     scheduled.add(textEl);
     const runGeneration = queue.currentGeneration;
     const existingSibling = textEl.nextElementSibling;
+    const article = textEl.closest(ARTICLE_SELECTOR);
     scheduleFrame(() => {
       scheduled.delete(textEl);
       if (!isCurrentRun(runGeneration)) return;
       const target = getLiveLookupTarget(cached.tweetId, textEl);
-      if (!target) return;
+      if (!target) {
+        const currentArticle = textEl.closest(ARTICLE_SELECTOR) ?? article;
+        const currentTweetId = currentArticle?.isConnected && extractTweetId(currentArticle);
+        if (currentArticle && currentTweetId && currentTweetId !== cached.tweetId) handleArticleVisible(currentArticle);
+        return;
+      }
       if (!canUseCachedEntry(cached, target.source)) {
         handleArticleVisible(target.article);
         return;
       }
       if (textEl.nextElementSibling !== existingSibling) return;
-      mountCacheEntry(textEl, cached);
+      const root = mountCacheEntry(textEl, cached);
+      if (showOriginal) root.querySelector<HTMLButtonElement>('[data-xat-toggle]')?.click();
       maybeExpandCacheHit(textEl, cached, runGeneration);
     });
   }
@@ -597,6 +623,11 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       const latestCached = readMemoryCache(tweetId, nextSource) ??
         (canUseCachedEntry(cached, nextSource) ? cached : null);
       const wasShowingOriginal = textEl.style.display !== 'none';
+      const oldRoot = mountedArticleRoots.get(article)?.root;
+      const active = doc.activeElement;
+      const focusSelector = active && oldRoot?.contains(active)
+        ? ['[data-xat-toggle]', '[data-xat-llm-retranslate]'].find((selector) => active.matches(selector))
+        : undefined;
       if (nextCandidate.textEl !== textEl) {
         clearArticleRoots(article, tweetId, textEl, false);
         restoreHiddenTextEl(textEl);
@@ -607,6 +638,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       }
       const root = mountCacheEntry(nextCandidate.textEl, latestCached);
       if (wasShowingOriginal) root.querySelector<HTMLButtonElement>('[data-xat-toggle="true"]')?.click();
+      if (focusSelector) root.querySelector<HTMLButtonElement>(focusSelector)?.focus?.();
     }
   }
 
@@ -653,6 +685,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     if (pendingLlmTargets.size > 0) {
       for (const pending of pendingLlmTargets.values()) {
         pending.cancelled = true;
+        for (const textEl of pending.targets) {
+          const root = textEl.nextElementSibling;
+          if (root && llmStatusOwner.get(root) === pending) root.remove();
+        }
         try {
           void sendMessage({ type: 'CANCEL_OPENAI_REQUEST', requestId: pending.requestId }).catch(() => {});
         } catch {
@@ -671,6 +707,33 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
   function showLlmLoading(textEl: HTMLElement, pending: PendingLlmRequest): void {
     const row = setLlmInlineStatus(textEl, pending.tweetId, { kind: 'loading' });
+    if (row) llmStatusOwner.set(row, pending);
+  }
+
+  function showLlmResult(
+    textEl: HTMLElement,
+    pending: PendingLlmRequest,
+    status: Exclude<Parameters<typeof setLlmInlineStatus>[2], { kind: 'loading' }>,
+  ): void {
+    const root = textEl.nextElementSibling;
+    if (root && llmStatusOwner.get(root) === pending) {
+      llmStatusOwner.delete(root);
+      root.setAttribute('data-xat-state', 'failed');
+      root.replaceChildren();
+      if (status.kind === 'hint') {
+        const action = textEl.ownerDocument.createElement('button');
+        action.type = 'button';
+        action.textContent = '大模型重翻';
+        action.setAttribute('data-xat-llm-retranslate', 'true');
+        action.addEventListener('click', (event) => {
+          event.stopPropagation();
+          retranslateWithLlm(pending.tweetId, textEl, pending.originError);
+        });
+        root.append(action);
+      }
+      rememberMountedRoot(textEl, root);
+    }
+    const row = setLlmInlineStatus(textEl, pending.tweetId, status);
     if (row) llmStatusOwner.set(row, pending);
   }
 
@@ -739,7 +802,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
 
     if (error?.code === 'OPENAI_CANCELLED') {
-      updateLlmTargets(pending, (targetEl) => clearLlmInlineStatus(targetEl, tweetId), false);
+      updateLlmTargets(pending, (targetEl) => clearLlmInlineStatus(targetEl, tweetId), 'clear');
       return;
     }
     const status = error ? formatOpenAIInlineError(error)
@@ -749,38 +812,49 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       warnFn('[x-auto-translate] llm translation failed', { tweetId, code, ...(httpStatus !== undefined ? { httpStatus } : {}) });
     }
     updateLlmTargets(pending, (targetEl) => {
-      setLlmInlineStatus(targetEl, tweetId, status.kind === 'hint' ? { ...status, kind: 'hint' } : {
+      showLlmResult(targetEl, pending, status.kind === 'hint' ? { kind: 'hint', message: status.message } : {
         ...status,
         kind: 'error',
         onRetry: () => retranslateWithLlm(tweetId, targetEl, pending.originError),
       });
-    });
+    }, status.kind === 'hint' ? 'keep-result' : 'retry');
   }
 
   function updateLlmTargets(
     pending: PendingLlmRequest,
     update: (textEl: HTMLElement) => void,
-    retryIfExpanded = true,
+    onExpanded: 'retry' | 'keep-result' | 'clear' = 'retry',
   ): void {
     const { tweetId, source, generation, targets } = pending;
     scheduleFrame(() => {
       if (pending.cancelled || !isCurrentRun(generation)) return;
       for (const textEl of targets) {
-        const loading = textEl.nextElementSibling?.querySelector('[data-xat-llm-status="loading"]');
-        const owner = loading && llmStatusOwner.get(loading);
+        const root = textEl.nextElementSibling;
+        const placeholderOwner = root && llmStatusOwner.get(root);
+        const placeholder = placeholderOwner === pending;
+        const loading = root?.querySelector('[data-xat-llm-status="loading"]');
+        const owner = placeholderOwner ?? (loading && llmStatusOwner.get(loading));
+        if (placeholder && onExpanded === 'clear') {
+          root?.remove();
+          continue;
+        }
         if (matchesTweetSource(tweetId, textEl, source)) {
           if (!owner || owner === pending) update(textEl);
           continue;
         }
         if (owner !== pending) continue;
-        const live = retryIfExpanded && source.sourceTruncated ? getLiveLookupTarget(tweetId, textEl) : undefined;
+        const live = onExpanded !== 'clear' && source.sourceTruncated ? getLiveLookupTarget(tweetId, textEl) : undefined;
         if (live && !live.source.sourceTruncated) {
-          const row = setLlmInlineStatus(textEl, tweetId, {
-            kind: 'error',
-            message: '正文已展开，请重试全文',
-            onRetry: () => retranslateWithLlm(tweetId, textEl, pending.originError),
-          });
-          if (row) llmStatusOwner.set(row, pending);
+          if (onExpanded === 'keep-result') update(textEl);
+          else {
+            showLlmResult(textEl, pending, {
+              kind: 'error',
+              message: '正文已展开，请重试全文',
+              onRetry: () => retranslateWithLlm(tweetId, textEl, pending.originError),
+            });
+          }
+        } else if (placeholder) {
+          root?.remove();
         } else {
           clearLlmInlineStatus(textEl, tweetId);
         }
@@ -890,6 +964,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
       scheduleFrame(() => {
         const expandedArticles = new Set<Element>();
+        const expandedExtras: HTMLElement[] = [];
+        const mountedExtras: HTMLElement[] = [];
         let refreshed: StandbyTarget | undefined;
         try {
           if (!isCurrentRun(runGeneration)) return;
@@ -897,17 +973,22 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
             const candidate = extractFeedCandidate(refreshArticle);
             if (candidate?.tweetId === tweetId && !candidate.isTruncated) {
               const freshSource = fingerprintSource(candidate.textEl, false);
-              if (freshSource.sourceHash !== source.sourceHash) {
+              if (freshSource.sourceHash !== source.sourceHash || candidate.textEl !== textEl) {
                 refreshed = { article: refreshArticle, textEl: candidate.textEl, source: freshSource };
               }
             }
           }
+          const primarySourceIsCurrent = !extraTargets?.size || matchesTweetSource(tweetId, textEl, source);
           for (const targetEl of targets) {
-            const extra = translatedEntry && extraTargets?.has(targetEl) ? getLiveLookupTarget(tweetId, targetEl) : undefined;
+            const extra = extraTargets?.has(targetEl) ? getLiveLookupTarget(tweetId, targetEl) : undefined;
+            if (extra && (refreshed || (translatedEntry && !primarySourceIsCurrent && extra.source.sourceTruncated))) continue;
             const compatibleExtra = extra && translatedEntry && canUseCachedEntry(translatedEntry, extra.source);
-            if (!compatibleExtra && !matchesTweetSource(tweetId, targetEl, source)) {
+            const failedExtra = extra && !result.ok && result.error.code !== 'CANCELLED';
+            if (!compatibleExtra && !failedExtra && !matchesTweetSource(tweetId, targetEl, source)) {
               clearTargetLoading(tweetId, targetEl);
-              if (source.sourceTruncated) {
+              if (source.sourceTruncated && extra && !extra.source.sourceTruncated) {
+                expandedExtras.push(targetEl);
+              } else if (source.sourceTruncated) {
                 const article = targetEl.closest(ARTICLE_SELECTOR) ?? (targetEl === activeTextEl ? activeArticle : null);
                 const candidate = article && extractFeedCandidate(article);
                 if (article?.isConnected && article !== refreshed?.article &&
@@ -922,8 +1003,9 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
             if (sibling?.getAttribute('data-xat-root') !== tweetId || sibling.getAttribute('data-xat-state') !== 'loading') continue;
             if (translatedEntry) {
               mountCacheEntry(targetEl, translatedEntry);
+              if (extra && !translatedEntry.sourceTruncated) mountedExtras.push(targetEl);
             } else if (!result.ok && result.error.code !== 'CANCELLED') {
-              mountFailedEntry(targetEl, tweetId, result.error, source.sourceHash);
+              mountFailedEntry(targetEl, tweetId, result.error, extra?.source.sourceHash ?? source.sourceHash);
             }
           }
         } finally {
@@ -933,14 +1015,32 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
           clearArticleRoots(refreshed.article, tweetId, textEl, true);
           queueExpandedTranslation(tweetId, refreshed, extraTargets);
         }
-        for (const article of expandedArticles) handleArticleVisible(article);
+        for (const extraTextEl of expandedExtras) {
+          if (!isCurrentRun(runGeneration)) return;
+          const target = getLiveLookupTarget(tweetId, extraTextEl);
+          if (!target) continue;
+          scheduler.syncMemberArticle(tweetId, target.article);
+          admitForTranslation(tweetId, target.article, extraTextEl, target.source);
+        }
+        if (translatedEntry) {
+          for (const extraTextEl of mountedExtras) {
+            if (!isCurrentRun(runGeneration)) return;
+            maybeExpandCacheHit(extraTextEl, translatedEntry, runGeneration);
+          }
+        }
+        for (const article of expandedArticles) {
+          if (!isCurrentRun(runGeneration)) return;
+          handleArticleVisible(article);
+        }
       });
     })();
   }
 
-  function mountCacheHit(tweetId: string, article: Element, textEl: HTMLElement, cached: TranslationCacheEntry): void {
+  function mountCacheHit(
+    tweetId: string, article: Element, textEl: HTMLElement, cached: TranslationCacheEntry, showOriginal = false,
+  ): void {
     scheduler.syncMemberArticle(tweetId, article);
-    mountCachedTranslation(textEl, cached);
+    mountCachedTranslation(textEl, cached, showOriginal);
   }
 
   function admitOrPark(tweetId: string, { article, textEl, source }: StandbyTarget, fromStandby = false): void {
@@ -953,6 +1053,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         if (textEl !== pending.textEl) (pending.extraTargets ??= new Set()).add(textEl);
       } else {
         pending.cancel();
+        pending.extraTargets?.delete(textEl);
         admitForTranslation(tweetId, article, textEl, source, pending.extraTargets);
       }
       return;
@@ -983,8 +1084,21 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     startArticleExpand({ tweetId, mode: 'admit', article, textEl, button, runGeneration, extraTargets, onDone: finishAdmitExpand });
 
     function finishAdmitExpand(outcome: ExpandOutcome, extras?: Set<HTMLElement>): void {
-      if (!isCurrentRun(runGeneration) || !article.isConnected) {
+      if (!isCurrentRun(runGeneration)) {
         clearArticleRoots(article, tweetId, textEl, true);
+        return;
+      }
+      if (!article.isConnected) {
+        clearArticleRoots(article, tweetId, textEl, true);
+        const live = [...(extras ?? [])].flatMap((extra) => {
+          const target = getLiveLookupTarget(tweetId, extra);
+          return target ? [target] : [];
+        });
+        const [next, ...rest] = live;
+        if (next) {
+          scheduler.syncMemberArticle(tweetId, next.article);
+          admitForTranslation(tweetId, next.article, next.textEl, next.source, new Set(rest.map((target) => target.textEl)));
+        }
         return;
       }
       const nextCandidate = outcome === 'recycled' ? null : extractFeedCandidate(article);
@@ -1052,6 +1166,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       return false;
     }
     pending.targets.add(textEl);
+    const root = textEl.nextElementSibling;
+    if (root && llmStatusOwner.get(root) === pending) return true;
     clearTargetLoading(tweetId, textEl);
     if (hasSettledRoot(tweetId, textEl)) {
       const loading = textEl.nextElementSibling?.querySelector('[data-xat-llm-status="loading"]');
@@ -1060,9 +1176,18 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       const { error, sourceHash } = pending.originError;
       mountFailedEntry(textEl, tweetId, error, sourceHash);
       showLlmLoading(textEl, pending);
-    } else if (pending.originState === 'translated') {
-      const cached = readMemoryCache(tweetId, source) ?? pending.originEntry;
-      if (cached) mountCacheHit(tweetId, article, textEl, cached);
+    } else {
+      const { originEntry } = pending;
+      const cached = readMemoryCache(tweetId, source) ??
+        (originEntry && canUseCachedEntry(originEntry, source) ? originEntry : null);
+      if (cached) {
+        mountCacheHit(tweetId, article, textEl, cached);
+      } else {
+        const placeholder = mountLoadingState(textEl, tweetId);
+        const status = placeholder.querySelector('[data-xat-status="loading"]');
+        if (status) status.textContent = '大模型翻译中…';
+        llmStatusOwner.set(placeholder, pending);
+      }
     }
     return true;
   }
@@ -1142,7 +1267,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
     const candidate = extractFeedCandidate(article);
     const outerTextEl = candidate?.textEl ?? findOuterTweetText(article);
-    if (outerTextEl) removeStaleTranslationRoot(outerTextEl);
+    const staleRoot = outerTextEl ? removeStaleTranslationRoot(article, outerTextEl) : undefined;
     if (!candidate) return;
 
     const { tweetId, textEl, isTruncated } = candidate;
@@ -1155,12 +1280,13 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     const targets = pendingTargets.get(tweetId);
     let state: string | null = null;
     let mounted: TranslationCacheEntry | undefined;
+    let llmOwner: PendingLlmRequest | undefined;
     if (sibling?.getAttribute('data-xat-root') === tweetId) {
       state = sibling.getAttribute('data-xat-state');
       const llmRow = sibling.querySelector('[data-xat-llm-status]');
-      const llmOwner = llmRow && llmStatusOwner.get(llmRow);
-      if (llmOwner?.source.sourceTruncated && !llmOwner.cancelled && !isTruncated) return;
-      if (!hasPendingLlm && !llmOwner && llmRow?.getAttribute('data-xat-llm-status') === 'loading') {
+      llmOwner = llmRow ? llmStatusOwner.get(llmRow) : llmStatusOwner.get(sibling);
+      if (state === 'loading' && llmOwner && !llmOwner.cancelled) return;
+      if (!hasPendingLlm && !(llmOwner && !llmOwner.cancelled) && llmRow?.getAttribute('data-xat-llm-status') === 'loading') {
         clearLlmInlineStatus(textEl, tweetId);
       }
       if (state === 'translated') {
@@ -1178,6 +1304,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
 
     const source = fingerprintSource(textEl, isTruncated);
     if (attachPendingLlmTarget(tweetId, article, textEl, source)) return;
+    if (llmOwner && !llmOwner.cancelled && ((!isTruncated && llmOwner.source.sourceTruncated) ||
+        (mounted && !canUseCachedEntry(mounted, source)))) {
+      const cached = readMemoryCache(tweetId, source);
+      if (cached && !cached.sourceTruncated) {
+        mountCacheHit(tweetId, article, textEl, cached, isShowingOriginal(sibling ?? undefined));
+      }
+      return;
+    }
     if (!hasPendingLlm && (canUpgradeFailed || mounted?.tier === 'free')) {
       const cached = readMemoryCache(tweetId, source);
       if (cached?.tier === 'llm') {
@@ -1194,7 +1328,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
     const cached = readMemoryCache(tweetId, source);
     if (cached) {
-      mountCacheHit(tweetId, article, textEl, cached);
+      mountCacheHit(tweetId, article, textEl, cached, isShowingOriginal(staleRoot));
       return;
     }
     if (!persistentCache || targets || pendingExpands.get(tweetId)?.mode === 'admit') {
@@ -1342,25 +1476,35 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       return;
     }
     const scanGen = queue.currentGeneration;
-    const candidates = new Map<string, StandbyTarget[]>();
+    const candidates = new Map<string, Array<StandbyTarget & { showOriginal: boolean }>>();
     for (const article of doc.querySelectorAll(ARTICLE_SELECTOR)) {
       const observed = observedArticles.has(article);
-      const outer = findOuterTweetText(article);
-      const removedStaleRoot = outer && removeStaleTranslationRoot(outer);
-      if (observed && !removedStaleRoot) continue;
+      const mounted = mountedArticleRoots.get(article);
+      const replaced = mounted && !mounted.textEl.isConnected && mounted.routeKey === currentRouteKey;
+      if (observed && !replaced) continue;
       if (!observed) {
         observedArticles.add(article);
         intersectionObserver.observe(article);
       }
+      let showOriginal = false;
+      if (replaced) {
+        const pending = pendingExpands.get(mounted.root.getAttribute('data-xat-root') ?? '');
+        if (pending?.mode === 'cache-hit' && pending.article === article && pending.textEl === mounted.textEl) continue;
+        showOriginal = isShowingOriginal(mounted.root);
+        mounted.root.remove();
+        mountedArticleRoots.delete(article);
+        if (mounted.textEl.hasAttribute('data-xat-hidden')) restoreHiddenTextEl(mounted.textEl);
+      }
       const candidate = extractFeedCandidate(article);
       if (!candidate) continue;
       const { tweetId, textEl, isTruncated } = candidate;
+      if (!replaced) showOriginal = isShowingOriginal(removeStaleTranslationRoot(article, textEl));
       scheduler.syncMemberArticle(tweetId, article);
       if ((!pendingLlmTargets.has(tweetId) && hasSettledRoot(tweetId, textEl)) ||
           pendingTargets.get(tweetId)?.has(textEl) || pendingMountFrames.has(textEl) ||
           hasPendingAdmitExpand(tweetId, textEl)) continue;
 
-      const target = { article, textEl, source: fingerprintSource(textEl, isTruncated) };
+      const target = { article, textEl, source: fingerprintSource(textEl, isTruncated), showOriginal };
       const group = candidates.get(tweetId);
       if (group) group.push(target);
       else candidates.set(tweetId, [target]);
@@ -1370,12 +1514,12 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     for (const [tweetId, targets] of candidates) {
       for (const target of targets) {
         if (!isCurrentRun(scanGen)) return;
-        const { article, textEl, source } = target;
+        const { article, textEl, source, showOriginal } = target;
         if (attachPendingLlmTarget(tweetId, article, textEl, source)) continue;
         if (hasSettledRoot(tweetId, textEl)) continue;
         const cached = readMemoryCache(tweetId, source);
         if (cached) {
-          mountCacheHit(tweetId, article, textEl, cached);
+          mountCacheHit(tweetId, article, textEl, cached, showOriginal);
         } else if (!persistentCache || pendingTargets.has(tweetId) || pendingExpands.get(tweetId)?.mode === 'admit') {
           admitOrPark(tweetId, target);
         } else {
@@ -1551,6 +1695,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     freeTierTranslator.stop();
     resetBatches();
     mountedCacheMeta = new WeakMap<HTMLElement, TranslationCacheEntry>();
+    mountedArticleRoots = new WeakMap();
     restoreAllTranslations(doc);
   }
 

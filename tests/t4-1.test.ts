@@ -11,6 +11,8 @@ import {
   isTruncatedFoldedArticle,
 } from '../src/content/extractor.ts';
 import { extractCanonicalSourceText, extractPlainComparableText } from '../src/content/format-guard.ts';
+import { createChromeOfflineAdapter } from '../src/content/chrome-offline-adapter.ts';
+import { createFreeTierTranslator } from '../src/content/free-tier-translator.ts';
 import { DEFAULT_EXPAND_TIMEOUT_MS, createContentController } from '../src/content/index.ts';
 import type { ContentControllerDeps, StorageChangeListener } from '../src/content/index.ts';
 import {
@@ -155,7 +157,7 @@ function settle(): Promise<void> {
 }
 
 function harness(t: TestContext, deps: Pick<ContentControllerDeps,
-  'persistentCache' | 'expandTimeoutMs' | 'initialBatchSize' | 'translate' | 'sendMessage'> = {}) {
+  'persistentCache' | 'expandTimeoutMs' | 'initialBatchSize' | 'translate' | 'sendMessage' | 'freeTierTranslator'> = {}) {
   const { document } = parseHTML('<!doctype html><html><body></body></html>');
   const doc = document as unknown as Document;
   doc.body.innerHTML = fixture;
@@ -233,6 +235,7 @@ function harness(t: TestContext, deps: Pick<ContentControllerDeps,
     },
     setRoute(next: string) { route = next; },
     navigate(next: string) { route = next; assert.equal(controller.checkRouteChange(), true); },
+    dispatch(type: string) { events.dispatchEvent(new Event(type)); },
     scrollTo(y: number) { win.scrollY = y; events.dispatchEvent(new Event('scroll')); },
     intersect(...articles: Element[]) { assert.ok(intersect); intersect(articles); },
     activeExpands() { return observers.filter((observer) => observer.target !== doc.body && observer.active); },
@@ -249,6 +252,10 @@ function harness(t: TestContext, deps: Pick<ContentControllerDeps,
     publish(entry: TranslationCacheEntry) {
       assert.ok(changeStorage, 'Bootstrap must register the storage listener');
       changeStorage({ [makeCacheKey(entry.tweetId)]: { newValue: entry } }, 'local');
+    },
+    drawFrame() {
+      for (const frame of frames.splice(0)) frame();
+      return frames.length;
     },
     async render() {
       await settle();
@@ -1056,7 +1063,10 @@ for (const change of ['recycled tweet', 'incompatible source'] as const) {
     const h = harness(t, { persistentCache: cache.store });
     const article = h.append();
     cache.seed(entryFor(article, 'x-native', '过期 DOM 绑定的缓存译文'));
-    const clicks = clickMore(article);
+    const clicks = clickMore(article, () => {
+      assert.equal(article.querySelector('[data-xat-state="translated"]'), null);
+      expand(article);
+    });
     h.controller.start();
     await settle();
     assert.deepEqual(cache.reads, [[makeCacheKey(fixtureId)]]);
@@ -1069,13 +1079,17 @@ for (const change of ['recycled tweet', 'incompatible source'] as const) {
       find(article, moreSelector).setAttribute('type', 'submit');
     }
     await h.render();
-    assert.equal(clicks(), 0);
-
     if (change === 'recycled tweet') {
-      assert.equal(article.querySelector(rootSelector), null);
+      assert.equal(clicks(), 0);
       assert.equal(h.controller.getState().currentBatchUsed, 0);
       assert.deepEqual(h.calls, []);
+      await h.render();
+      assert.equal(clicks(), 1);
+      assert.deepEqual(h.calls, ['9401']);
+      assert.equal(h.controller.getState().currentBatchUsed, 1);
+      assert.doesNotMatch(assertRoot(article).textContent ?? '', /过期 DOM 绑定的缓存译文/);
     } else {
+      assert.equal(clicks(), 0);
       await h.render();
       assert.deepEqual(h.calls, [fixtureId]);
       assert.doesNotMatch(assertRoot(article).textContent ?? '', /过期 DOM 绑定的缓存译文/);
@@ -1379,3 +1393,408 @@ test('a failed expansion stays suppressed on a same-route remount even without a
   assert.equal(h.controller.getState().cacheSize, 0);
   assert.equal(timers.active.size, 0);
 });
+
+test('a full duplicate retried after a truncated offline result retains the original batch admission', async (t) => {
+  const timers = createTimerHarness(t);
+  const sources: string[] = [];
+  const freeTierTranslator = createFreeTierTranslator({
+    translateNative: async () => errResult('X_NATIVE_UNAVAILABLE', 'Native translation unavailable'),
+    offlineAdapter: {
+      ...createChromeOfflineAdapter(),
+      async translate({ tweetId, textEl }) {
+        if (tweetId === fixtureId) sources.push(textEl.textContent ?? '');
+        return okResult(translation(tweetId));
+      },
+    },
+  });
+  const h = harness(t, { initialBatchSize: 2, freeTierTranslator });
+  const first = h.append();
+  const ordinary = h.append('9801', false);
+  h.append('9802', false);
+  h.controller.start();
+  const duplicate = h.append();
+  h.intersect(duplicate);
+  expand(duplicate);
+  h.intersect(ordinary);
+  h.scrollTo(100);
+  await h.render();
+  assert.equal(h.controller.getState().currentBatchUsed, 1);
+
+  timers.expireAll();
+  await h.render();
+  await h.render();
+  assert.equal(sources.length, 2);
+  assert.doesNotMatch(sources[0], /full report/);
+  assert.match(sources[1], /full report/);
+  assert.equal(h.controller.getState().currentBatchUsed, 1);
+  assertRoot(first);
+  assertTailLinks(assertRoot(duplicate));
+});
+
+test('the scan remounts a replaced cached body with its original view selected', async (t) => {
+  const timers = createTimerHarness(t);
+  const h = harness(t);
+  await h.controller.bootstrap();
+  const article = h.append();
+  const reference = article.cloneNode(true) as HTMLElement;
+  expand(reference);
+  h.publish(entryFor(reference, 'openai'));
+  h.controller.start();
+  await h.render();
+  const old = assertRoot(article);
+  find<HTMLButtonElement>(old, '[data-xat-toggle]').click();
+  timers.expireAll();
+  const textEl = expand(article, true);
+  h.scan();
+  await h.render();
+
+  const root = assertRoot(article);
+  const toggle = find<HTMLButtonElement>(root, '[data-xat-toggle]');
+  assert.equal(old.isConnected, false);
+  assert.equal(toggle.textContent, '看译文');
+  assert.equal(textEl.style.display, '');
+  assert.equal(find(root, '[data-xat-body]').style.display, 'none');
+  toggle.click();
+  assertTailLinks(root);
+  assert.equal(textEl.style.display, 'none');
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.controller.getState().currentBatchUsed, 0);
+});
+
+for (const trigger of ['scan', 'visibility'] as const) {
+  test(`the ${trigger} rebinds free retry after React replaces a failed post body`, async (t) => {
+    const h = harness(t, { translate: async () => errResult('X_NATIVE_UNAVAILABLE', 'Translation unavailable') });
+    const article = h.append(fixtureId, false);
+    h.controller.start();
+    await h.render();
+    const oldRoot = assertRoot(article, 'failed');
+    const { textEl } = candidate(article);
+    const replacement = textEl.cloneNode(true) as HTMLElement;
+    textEl.replaceWith(replacement);
+    if (trigger === 'scan') h.scan();
+    else h.controller.handleArticleVisible(article);
+    await h.render();
+    if (trigger === 'scan') await h.render();
+
+    const failed = assertRoot(article, 'failed');
+    assert.equal(oldRoot.isConnected, false);
+    assert.equal(replacement.nextElementSibling === failed, true);
+    find<HTMLButtonElement>(failed, '[data-xat-retry]').click();
+    await h.render();
+    assert.deepEqual(h.calls, [fixtureId, fixtureId, fixtureId]);
+    assertRoot(article, 'failed');
+  });
+}
+
+test('scans do not inspect observed bodies whose mounts are unchanged or from the previous route', async (t) => {
+  const h = harness(t, { translate: async () => errResult('X_NATIVE_UNAVAILABLE', 'Translation unavailable') });
+  const oldArticle = h.append(fixtureId, false);
+  const ignored = h.append('9803', false);
+  candidate(ignored).textEl.textContent = '这篇正文只使用中文。';
+  h.controller.start();
+  await h.render();
+  const { textEl } = candidate(oldArticle);
+  const oldQueries = t.mock.method(oldArticle, 'querySelectorAll');
+  const ignoredQueries = t.mock.method(ignored, 'querySelectorAll');
+  h.scan();
+  await h.render();
+  assert.equal(oldQueries.mock.callCount(), 0);
+  assert.equal(ignoredQueries.mock.callCount(), 0);
+
+  textEl.replaceWith(textEl.cloneNode(true));
+  const newPage = h.append('9804', false);
+  h.navigate('/explore');
+  await h.render();
+  assert.equal(oldQueries.mock.callCount(), 0);
+  assert.equal(ignoredQueries.mock.callCount(), 0);
+  assert.deepEqual(h.calls, [fixtureId, '9804']);
+  assert.equal(h.controller.getState().currentBatchUsed, 1);
+  assertRoot(newPage, 'failed');
+});
+
+test('a same-content React replacement behind a busy queue gets a new correctly bound translation', async (t) => {
+  const blocked = deferred<ReturnType<typeof okResult<TranslatedPost>>>();
+  const h = harness(t, {
+    translate: (tweetId) => tweetId === '9805' ? blocked.promise : Promise.resolve(okResult(translation(tweetId))),
+  });
+  h.append('9805', false);
+  const article = h.append();
+  clickMore(article, () => expand(article));
+  h.controller.start();
+  const loading = assertRoot(article, 'loading');
+  const oldSource = sourceOf(article);
+  const { textEl } = candidate(article);
+  const replacement = textEl.cloneNode(true) as HTMLElement;
+  textEl.replaceWith(replacement);
+  assert.deepEqual(sourceOf(article), oldSource);
+  blocked.resolve(okResult(translation('9805')));
+  await h.render();
+  await h.render();
+
+  assert.equal(loading.isConnected, false);
+  assert.equal(replacement.nextElementSibling === assertRoot(article), true);
+  assertTailLinks(assertRoot(article));
+  assert.deepEqual(h.calls, ['9805', fixtureId]);
+  assert.equal(h.controller.getState().currentBatchUsed, 2);
+});
+
+test('a folded duplicate only mounts the result for the refreshed full source', async (t) => {
+  const firstResult = deferred<ReturnType<typeof okResult<TranslatedPost>>>();
+  const refreshedResult = deferred<ReturnType<typeof okResult<TranslatedPost>>>();
+  let calls = 0;
+  const h = harness(t, {
+    translate: () => (++calls === 1 ? firstResult : refreshedResult).promise,
+  });
+  const article = h.append();
+  h.controller.start();
+  const duplicate = h.append();
+  replaceWithLink(find(duplicate, moreSelector));
+  h.intersect(duplicate);
+  const fullText = expand(article);
+  h.notify(article);
+  fullText.append(' The report was updated.');
+  firstResult.resolve(okResult(translation(fixtureId, '已失效的全文译文')));
+  await h.render();
+  assert.deepEqual(h.calls, [fixtureId, fixtureId]);
+  assertRoot(duplicate, 'loading');
+  assert.doesNotMatch(duplicate.textContent ?? '', /已失效的全文译文/);
+
+  refreshedResult.resolve(okResult(translation(fixtureId, '刷新后的全文译文')));
+  await h.render();
+  assert.match(assertRoot(duplicate).textContent ?? '', /刷新后的全文译文/);
+  assert.equal(h.controller.getState().currentBatchUsed, 1);
+});
+
+test('a folded duplicate receiving a queued full translation also expands its safe button', async (t) => {
+  const h = harness(t);
+  const article = h.append();
+  h.controller.start();
+  const duplicate = h.append();
+  const clicks = clickMore(duplicate, () => expand(duplicate));
+  h.intersect(duplicate);
+  expand(article);
+  h.notify(article);
+  await h.render();
+
+  assert.equal(clicks(), 1);
+  assert.equal(candidate(duplicate).isTruncated, false);
+  assertTailLinks(assertRoot(duplicate));
+  assert.deepEqual(h.calls, [fixtureId]);
+  assert.equal(h.activeExpands().length, 0);
+});
+
+test('free translation failure gives a live duplicate with different text its own retry button', async (t) => {
+  const h = harness(t, { translate: async () => errResult('X_NATIVE_UNAVAILABLE', 'Translation unavailable') });
+  const article = h.append();
+  h.controller.start();
+  const duplicate = h.append();
+  h.intersect(duplicate);
+  expand(duplicate, false, ' A different ending for the duplicate.');
+  expand(article);
+  h.notify(article);
+  await h.render();
+
+  assertRoot(article, 'failed');
+  find<HTMLButtonElement>(assertRoot(duplicate, 'failed'), '[data-xat-retry]').click();
+  await h.render();
+  assertRoot(duplicate, 'failed');
+  assert.deepEqual(h.calls, [fixtureId, fixtureId]);
+  assert.equal(h.controller.getState().currentBatchUsed, 1);
+});
+
+for (const finish of ['observer', 'timeout'] as const) {
+  test(`a disconnected expansion transfers its slot and remaining duplicates on ${finish}`, async (t) => {
+    const timers = createTimerHarness(t);
+    const h = harness(t, { initialBatchSize: 1 });
+    const article = h.append();
+    h.controller.start();
+    const next = h.append();
+    const last = h.append();
+    const nextClicks = clickMore(next);
+    const lastClicks = clickMore(last, () => expand(last));
+    h.intersect(next, last);
+    article.remove();
+    if (finish === 'observer') h.notify(article);
+    else timers.expireAll();
+
+    assert.equal(nextClicks(), 1);
+    assert.equal(lastClicks(), 0);
+    assert.equal(article.querySelector(rootSelector), null);
+    assert.equal(timers.active.size, 1);
+    expand(next);
+    h.notify(next);
+    await h.render();
+    assertTailLinks(assertRoot(next));
+    assertTailLinks(assertRoot(last));
+    assert.equal(lastClicks(), 1);
+    assert.deepEqual(h.calls, [fixtureId]);
+    assert.equal(h.controller.getState().currentBatchUsed, 1);
+    assert.equal(h.controller.getState().standbyCount, 0);
+    assert.equal(timers.active.size, 0);
+  });
+}
+
+for (const code of ['OPENAI_NOT_CONFIGURED', 'OPENAI_PERMISSION_DENIED'] as const) {
+  test(`a folded request keeps its ${code} hint after the source expands`, async (t) => {
+    const cache = createCache();
+    const response = deferred<ExtensionResponse>();
+    const h = harness(t, { persistentCache: cache.store, sendMessage: () => response.promise });
+    const article = h.append();
+    cache.seed(entryFor(article, 'chrome-offline'));
+    h.controller.start();
+    await h.render();
+    const root = assertRoot(article);
+    find<HTMLButtonElement>(root, '[data-xat-llm-retranslate]').click();
+    expand(article);
+    response.resolve({ ok: false, error: code, openaiError: { code, message: 'Cannot start translation' } });
+    await h.render();
+    h.controller.handleArticleVisible(article);
+    await h.render();
+
+    assert.equal(assertRoot(article) === root, true);
+    assert.match(find(root, '[data-xat-llm-status="hint"]').textContent ?? '',
+      code === 'OPENAI_NOT_CONFIGURED' ? /未配置模型/ : /测试连接.*授权/);
+    assert.equal(root.querySelector('[data-xat-llm-retry]'), null);
+    assert.deepEqual(h.calls, []);
+  });
+}
+
+for (const outcome of ['success', 'failure'] as const) {
+  test(`an incompatible origin does not reschedule frames and the LLM-only remount settles on ${outcome}`, async (t) => {
+    const cache = createCache();
+    const fullResponse = deferred<ExtensionResponse>();
+    const code = 'OPENAI_NETWORK_ERROR';
+    const failure = { ok: false, error: code, openaiError: { code, message: 'Network error' } } as const;
+    let requests = 0;
+    const h = harness(t, {
+      persistentCache: cache.store,
+      sendMessage: (message) => message.type === 'TRANSLATE_WITH_OPENAI'
+        ? (++requests === 1 ? Promise.resolve(failure) : fullResponse.promise)
+        : Promise.resolve({ ok: true, cancelled: true }),
+    });
+    const article = h.append();
+    cache.seed(entryFor(article, 'chrome-offline', '之前的截断译文'));
+    h.controller.start();
+    await h.render();
+    const old = assertRoot(article);
+    find<HTMLButtonElement>(old, '[data-xat-llm-retranslate]').click();
+    expand(article);
+    await h.render();
+    find<HTMLButtonElement>(old, '[data-xat-llm-retry]').click();
+    assert.equal(requests, 2);
+    const remount = h.append();
+    expand(remount);
+    h.controller.handleArticleVisible(remount);
+    assert.equal(h.drawFrame(), 0, 'No incompatible cache mount may schedule another frame');
+    const loading = assertRoot(remount, 'loading');
+    assert.match(loading.textContent ?? '', /大模型翻译中/);
+    h.controller.handleArticleVisible(remount);
+    assert.equal(assertRoot(remount, 'loading') === loading, true);
+    assert.deepEqual(h.calls, []);
+
+    fullResponse.resolve(outcome === 'success'
+      ? { ok: true, openaiTranslation: { tweetId: fixtureId, content: '大模型全文译文' } }
+      : failure);
+    await h.render();
+    if (outcome === 'success') {
+      assert.equal(assertRoot(remount).getAttribute('data-xat-tier'), 'llm');
+      assertTailLinks(assertRoot(remount));
+    } else {
+      h.controller.handleArticleVisible(article);
+      h.controller.handleArticleVisible(remount);
+      await h.render();
+      assert.equal(assertRoot(article) === old, true);
+      const error = find(old, '[data-xat-llm-status="error"]');
+      assert.doesNotMatch(error.textContent ?? '', /正文已展开/);
+      find(error, '[data-xat-llm-retry]');
+      find(assertRoot(remount, 'failed'), '[data-xat-llm-retry]');
+    }
+    assert.deepEqual(h.calls, []);
+  });
+}
+
+test('a full cache from another tab can replace a stale folded-request retry row', async (t) => {
+  const cache = createCache();
+  const h = harness(t, {
+    persistentCache: cache.store,
+    sendMessage: async () => ({
+      ok: false, error: 'OPENAI_NETWORK_ERROR',
+      openaiError: { code: 'OPENAI_NETWORK_ERROR', message: 'Network error' },
+    }),
+  });
+  await h.controller.bootstrap();
+  const article = h.append();
+  cache.seed(entryFor(article, 'chrome-offline'));
+  h.controller.start();
+  await h.render();
+  const root = assertRoot(article);
+  find<HTMLButtonElement>(root, '[data-xat-llm-retranslate]').click();
+  expand(article);
+  await h.render();
+  find(root, '[data-xat-llm-retry]');
+  h.publish(entryFor(article, 'openai', '其他标签页生成的全文'));
+  h.controller.handleArticleVisible(article);
+  await h.render();
+
+  const updated = assertRoot(article);
+  assert.equal(root.isConnected, false);
+  assert.equal(updated.getAttribute('data-xat-tier'), 'llm');
+  assert.match(updated.textContent ?? '', /其他标签页生成的全文/);
+  assert.equal(updated.querySelector('[data-xat-llm-status]'), null);
+  assertTailLinks(updated);
+  assert.deepEqual(h.calls, []);
+});
+
+test('revisiting a detached article clears its cancelled LLM loading and enables its action again', async (t) => {
+  const model = deferred<ExtensionResponse>();
+  const h = harness(t, {
+    sendMessage: (message) => message.type === 'TRANSLATE_WITH_OPENAI' ? model.promise
+      : Promise.resolve({ ok: true, cancelled: true }),
+  });
+  const article = h.append(fixtureId, false);
+  h.controller.start();
+  await h.render();
+  const root = assertRoot(article);
+  const button = find<HTMLButtonElement>(root, '[data-xat-llm-retranslate]');
+  button.click();
+  assert.equal(button.disabled, true);
+  article.remove();
+  h.dispatch('pagehide');
+  assert.equal(h.messages.at(-1)?.type, 'CANCEL_OPENAI_REQUEST');
+  find(root, '[data-xat-llm-status="loading"]');
+
+  h.doc.body.append(article);
+  h.controller.handleArticleVisible(article);
+  assert.equal(root.querySelector('[data-xat-llm-status]'), null);
+  assert.equal(button.disabled, false);
+  model.resolve({ ok: false, error: 'OPENAI_CANCELLED' });
+  await h.render();
+  assert.equal(assertRoot(article) === root, true);
+  assert.deepEqual(h.calls, [fixtureId]);
+});
+
+for (const control of ['data-xat-toggle', 'data-xat-llm-retranslate'] as const) {
+  test(`a cache-hit rebuild restores focus to ${control}`, async (t) => {
+    const cache = createCache();
+    const h = harness(t, { persistentCache: cache.store });
+    const article = h.append();
+    cache.seed(entryFor(article, 'x-native'));
+    h.controller.start();
+    await h.render();
+    const previous = assertRoot(article);
+    const button = find<HTMLButtonElement>(previous, `[${control}]`);
+    let focused: HTMLElement = button;
+    Object.defineProperty(h.doc, 'activeElement', { get: () => focused });
+    const focus = t.mock.method(Object.getPrototypeOf(button), 'focus', function (this: HTMLElement) { focused = this; });
+    if (control === 'data-xat-toggle') button.click();
+    expand(article, control === 'data-xat-llm-retranslate');
+    h.notify(article);
+    await h.render();
+
+    const root = assertRoot(article);
+    assert.equal(previous.isConnected, false);
+    assert.equal(focus.mock.callCount(), 1);
+    assert.equal(focused === find(root, `[${control}]`), true);
+    assertTailLinks(root);
+  });
+}
