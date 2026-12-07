@@ -113,6 +113,7 @@ export interface OpenAIError {
   httpStatus?: number;
   missingFields?: ReadonlyArray<'baseUrl' | 'apiKey' | 'model'>;
   configSaved?: boolean;
+  configSuperseded?: boolean;
   fallbackOpened?: boolean;
 }
 
@@ -133,6 +134,7 @@ export function formatOpenAIErrorMessage(
     missingFields?: ReadonlyArray<'baseUrl' | 'apiKey' | 'model'>;
     detail?: BaseUrlErrorDetail;
     configSaved?: boolean;
+    configSuperseded?: boolean;
     fallbackOpened?: boolean;
   },
 ): string {
@@ -163,6 +165,11 @@ export function formatOpenAIErrorMessage(
     case 'OPENAI_PERMISSION_DENIED':
       return '未授予该模型域名的访问权限，未发起请求';
     case 'OPENAI_PERMISSION_NEEDS_GESTURE':
+      if (options?.configSuperseded === true) {
+        return options.fallbackOpened === false
+          ? '检测到期间已有更新的配置并已保留，但未能自动打开独立窗口，请切换到非 X 标签页后点击扩展图标核对并点击「测试连接」完成一次性域名授权'
+          : '检测到期间已有更新的配置并已保留，请在新打开的独立窗口中核对后点击「测试连接」完成一次性域名授权';
+      }
       if (options?.fallbackOpened === false) {
         return options.configSaved === false
           ? '配置自动保存失败且未能自动打开独立窗口，请切换到非 X 标签页后点击扩展图标，重新核对并点击「测试连接」完成一次性域名授权'

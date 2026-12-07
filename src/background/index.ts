@@ -123,7 +123,8 @@ export function isSupportedXUrl(url: string | undefined): boolean {
 }
 
 const storageWriteTails = new WeakMap<StorageAreaLike, Promise<void>>();
-const openAIConfigWriteVersions = new WeakMap<StorageAreaLike, number>();
+const openAIConfigArrivalSeq = new WeakMap<StorageAreaLike, number>();
+const openAIConfigCommittedSeq = new WeakMap<StorageAreaLike, number>();
 
 function runStorageWriteInOrder<T>(area: StorageAreaLike, write: () => Promise<T>): Promise<T> {
   const result = (storageWriteTails.get(area) ?? Promise.resolve()).then(write);
@@ -131,17 +132,22 @@ function runStorageWriteInOrder<T>(area: StorageAreaLike, write: () => Promise<T
   return result;
 }
 
-async function writeVersionedOpenAIConfig(config: OpenAIConfig, area: StorageAreaLike): Promise<OpenAIConfig> {
-  const saved = await writeOpenAIConfig(config, area);
-  openAIConfigWriteVersions.set(area, (openAIConfigWriteVersions.get(area) ?? 0) + 1);
-  return saved;
+function allocateOpenAIConfigSeq(area: StorageAreaLike): number {
+  const seq = (openAIConfigArrivalSeq.get(area) ?? 0) + 1;
+  openAIConfigArrivalSeq.set(area, seq);
+  return seq;
 }
 
-function writeOpenAIConfigIfUnchanged(config: OpenAIConfig, area: StorageAreaLike, startVersion: number): Promise<boolean> {
+function writeOpenAIConfigIfLatest(
+  config: OpenAIConfig,
+  area: StorageAreaLike,
+  seq: number,
+): Promise<'saved' | 'superseded'> {
   return runStorageWriteInOrder(area, async () => {
-    if ((openAIConfigWriteVersions.get(area) ?? 0) !== startVersion) return false;
-    await writeVersionedOpenAIConfig(config, area);
-    return true;
+    if (seq <= (openAIConfigCommittedSeq.get(area) ?? 0)) return 'superseded';
+    await writeOpenAIConfig(config, area);
+    openAIConfigCommittedSeq.set(area, seq);
+    return 'saved';
   });
 }
 
@@ -208,7 +214,7 @@ async function handleOpenAIConnectionTest(
   if (!validated.ok) return openAIErrorResponse(validated.error);
 
   const versionArea = storageArea ?? getDefaultOpenAIStorageArea();
-  const startVersion = versionArea ? (openAIConfigWriteVersions.get(versionArea) ?? 0) : 0;
+  const testSeq = versionArea ? allocateOpenAIConfigSeq(versionArea) : 0;
   const permissions = extraDeps && 'permissions' in extraDeps
     ? extraDeps.permissions
     : (typeof chrome === 'undefined' ? null : (chrome.permissions ?? null));
@@ -238,9 +244,12 @@ async function handleOpenAIConnectionTest(
       if (alreadyGranted === null) return permissionDenied();
       if (alreadyGranted === false) {
         let configSaved = false;
+        let configSuperseded = false;
         try {
           if (versionArea) {
-            configSaved = await writeOpenAIConfigIfUnchanged(validated.config, versionArea, startVersion);
+            const writeStatus = await writeOpenAIConfigIfLatest(validated.config, versionArea, testSeq);
+            configSaved = writeStatus === 'saved';
+            configSuperseded = writeStatus === 'superseded';
           }
         } catch (saveError) {
           reportSanitizedFailure(warn, 'save_openai_config_before_fallback', saveError);
@@ -258,8 +267,9 @@ async function handleOpenAIConnectionTest(
         return openAIErrorResponse({
           code,
           configSaved,
+          ...(configSuperseded ? { configSuperseded } : {}),
           fallbackOpened,
-          message: formatOpenAIErrorMessage(code, { configSaved, fallbackOpened }),
+          message: formatOpenAIErrorMessage(code, { configSaved, configSuperseded, fallbackOpened }),
         });
       }
     }
@@ -274,16 +284,19 @@ async function handleOpenAIConnectionTest(
   });
   if (!result.ok) return openAIErrorResponse(result.error);
 
-  let configSaved: boolean;
+  let writeStatus: 'saved' | 'superseded';
   try {
     if (!versionArea) throw new Error('Storage area unavailable');
-    configSaved = await writeOpenAIConfigIfUnchanged(validated.config, versionArea, startVersion);
+    writeStatus = await writeOpenAIConfigIfLatest(validated.config, versionArea, testSeq);
   } catch (saveError) {
     const errorName = reportSanitizedFailure(warn, 'save_openai_config_after_test', saveError);
     return { ok: false, error: errorName };
   }
   const { baseUrl, model } = validated.config;
-  return { ok: true, openaiTest: { connected: true, baseUrl, model, ...(configSaved ? {} : { configSaved }) } };
+  return {
+    ok: true,
+    openaiTest: { connected: true, baseUrl, model, ...(writeStatus === 'superseded' ? { configSaved: false } : {}) },
+  };
 }
 
 export async function handleMessage(
@@ -332,7 +345,12 @@ export async function handleMessage(
       if (!validated.ok) return openAIErrorResponse(validated.error);
       const area = storageArea ?? getDefaultOpenAIStorageArea();
       if (!area) throw new Error('Storage area unavailable');
-      const saved = await runStorageWriteInOrder(area, () => writeVersionedOpenAIConfig(validated.config, area));
+      const seq = allocateOpenAIConfigSeq(area);
+      const saved = await runStorageWriteInOrder(area, async () => {
+        const config = await writeOpenAIConfig(validated.config, area);
+        openAIConfigCommittedSeq.set(area, Math.max(openAIConfigCommittedSeq.get(area) ?? 0, seq));
+        return config;
+      });
       return { ok: true, openaiConfig: saved };
     }
     if (message.type === 'TEST_OPENAI_CONNECTION') {

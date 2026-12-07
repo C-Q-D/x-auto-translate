@@ -56,6 +56,7 @@ export function validateAndNormalizeBaseUrl(raw: string): BaseUrlValidationResul
   if (!/^https?:\/\//iu.test(trimmed)) return invalidBaseUrl('malformed');
 
   const authority = trimmed.slice(trimmed.indexOf('://') + 3).split(/[/\\]/u, 1)[0];
+  if (authority === '') return invalidBaseUrl('malformed');
   if (authority.includes('@')) return invalidBaseUrl('credentials');
   if (authority.startsWith('[')) return invalidBaseUrl('ipv6_loopback');
 
