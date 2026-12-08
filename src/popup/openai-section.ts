@@ -110,6 +110,7 @@ const SAVE_FAILURE_MESSAGE = '模型配置保存失败，请稍后重试';
 const STALE_SAVE_MESSAGE = '检测到更新的配置变更，请核对后重试保存';
 const LOAD_FAILURE_MESSAGE = '读取模型列表失败，请重新打开设置面板后重试';
 const ACTIVATE_FAILURE_MESSAGE = '切换启用模型失败，请稍后重试';
+const STALE_ACTIVATE_MESSAGE = '模型列表已更新，请重新选择启用模型';
 const DELETE_FAILURE_MESSAGE = '删除模型失败，请稍后重试';
 const FALLBACK_TEST_FAILURE_MESSAGE = '连接测试失败，请稍后重试';
 const FALLBACK_LIST_FAILURE_MESSAGE = '获取模型列表失败，可直接手动输入模型名';
@@ -681,12 +682,29 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     }
   };
 
-  const closePopconfirm = (): void => {
+  const findDeleteButtonById = (id: string): HTMLButtonElement | null => {
+    const cards = modelsList.querySelectorAll<HTMLElement>('.model-item');
+    for (const card of Array.from(cards)) {
+      if (card.getAttribute('data-model-id') === id) {
+        return card.querySelector<HTMLButtonElement>('button[data-action="delete-model"]');
+      }
+    }
+    return null;
+  };
+
+  const closePopconfirm = (restoreFocus = false): void => {
     if (popconfirmId === null) {
       return;
     }
+    const targetId = popconfirmId;
     popconfirmId = null;
     syncPopconfirmDom();
+    if (restoreFocus) {
+      const delBtn = findDeleteButtonById(targetId);
+      if (delBtn && delBtn.isConnected && typeof delBtn.focus === 'function') {
+        delBtn.focus();
+      }
+    }
   };
 
   const syncActiveRowDom = (): void => {
@@ -1245,6 +1263,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
         optBtn.className = 'picker-option';
         optBtn.setAttribute('role', 'option');
         optBtn.setAttribute('data-model-option', entry.id);
+        optBtn.title = entry.id;
         optBtn.setAttribute('aria-selected', entry.id === currentVal ? 'true' : 'false');
 
         const idSpan = doc.createElement('span');
@@ -1796,6 +1815,10 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           resetApiKeyVisibility();
           listSeq += 1;
           editorTestSeq += 1;
+          if (!isNew) {
+            quickTestSeqById.set(nextProfile.id, (quickTestSeqById.get(nextProfile.id) ?? 0) + 1);
+            inFlightQuickTestIds.delete(nextProfile.id);
+          }
           editingId = null;
           setFeedbackElement(statusFeedback, '', 'neutral');
           renderModels();
@@ -2023,8 +2046,14 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
             return;
           }
           if (result.status === 'stale' && targetSeq === saveSeq) {
-            syncActiveRowDom();
+            if (editingId === null) {
+              popconfirmId = null;
+              renderModels();
+            } else {
+              syncActiveRowDom();
+            }
             notifyStore();
+            setFeedbackElement(statusFeedback, STALE_ACTIVATE_MESSAGE, 'neutral');
             return;
           }
           if (result.status === 'failed' && targetSeq === saveSeq) {
@@ -2313,7 +2342,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     }
     keyEvent.preventDefault();
     keyEvent.stopPropagation();
-    closePopconfirm();
+    closePopconfirm(true);
   };
 
   const load = async (options?: { preserveDraft?: boolean }): Promise<void> => {
@@ -2462,7 +2491,9 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     load,
     handleStorageChange,
     resetApiKeyVisibility,
-    closePopconfirm,
+    closePopconfirm(): void {
+      closePopconfirm(false);
+    },
     dispose(): void {
       if (disposed) {
         return;

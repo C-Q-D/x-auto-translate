@@ -1260,6 +1260,7 @@ export async function bindSettingsPanel(
   let activeTab: SettingsPanelTab = 'general';
   let currentTheme: PanelTheme = DEFAULT_PANEL_THEME;
   let committedTheme: PanelTheme = DEFAULT_PANEL_THEME;
+  let pendingRemoteTheme: PanelTheme | null = null;
   let themeLoaded = false;
   let themePendingWriteCount = 0;
   let themeLoadSeq = 0;
@@ -1467,6 +1468,7 @@ export async function bindSettingsPanel(
     }
     themeWriteSeq += 1;
     const seq = themeWriteSeq;
+    pendingRemoteTheme = null;
     themePendingWriteCount += 1;
     applyThemeUi(choice, true);
 
@@ -1492,7 +1494,7 @@ export async function bindSettingsPanel(
         themePendingWriteCount -= 1;
       }
 
-      if (disposed || outcome === 'stale') {
+      if (disposed) {
         return;
       }
       if (outcome === 'saved') {
@@ -1501,11 +1503,19 @@ export async function bindSettingsPanel(
           committedTheme = choice;
           themeLoaded = true;
         }
-        return;
-      }
-      if (seq === themeWriteSeq) {
+      } else if (outcome === 'failed' && seq === themeWriteSeq) {
         applyThemeUi(committedTheme, false);
         showToast('主题保存失败，请稍后重试', true);
+      }
+
+      if (themePendingWriteCount === 0 && pendingRemoteTheme !== null) {
+        const remoteTheme = pendingRemoteTheme;
+        pendingRemoteTheme = null;
+        committedTheme = remoteTheme;
+        themeLoaded = true;
+        if (remoteTheme !== currentTheme) {
+          applyThemeUi(remoteTheme, activeTab === 'general');
+        }
       }
     })();
   };
@@ -2054,7 +2064,10 @@ export async function bindSettingsPanel(
         committedTheme = parsedTheme;
         themeLoaded = true;
         if (themePendingWriteCount === 0) {
+          pendingRemoteTheme = null;
           applyThemeUi(parsedTheme, activeTab === 'general');
+        } else {
+          pendingRemoteTheme = parsedTheme;
         }
       }
     }

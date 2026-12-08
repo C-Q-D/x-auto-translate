@@ -1109,7 +1109,6 @@ test('r1: savingEditor/pendingWriteCount blocks concurrent edits and unlocks for
   editBtns[0].click();
   const saveBtn = findEl<HTMLButtonElement>(doc, 'button[data-action="save-model"]');
   const cancelBtn = findEl<HTMLButtonElement>(doc, 'button[data-action="cancel-model"]');
-  const feedback = findEl<HTMLElement>(doc, '.editor-feedback');
 
   saveBtn.click();
   assert.equal(sentSaves.length, 1);
@@ -1133,10 +1132,16 @@ test('r1: savingEditor/pendingWriteCount blocks concurrent edits and unlocks for
   await settle();
 
   assert.equal(fallbackWrites.length, 0);
-  assert.equal(saveBtn.disabled, false);
-  assert.equal(cancelBtn.disabled, false);
-  assert.equal(feedback.classList.contains('is-error'), true);
-  assert.equal(feedback.textContent, '检测到更新的配置变更，请核对后重试保存');
+  const liveSaveBtn = findEl<HTMLButtonElement>(doc, '.editor-card button[data-action="save-model"]');
+  const liveCancelBtn = findEl<HTMLButtonElement>(doc, '.editor-card button[data-action="cancel-model"]');
+  const liveFeedback = findEl<HTMLElement>(doc, '.editor-card .editor-feedback');
+  assert.equal(liveSaveBtn.isConnected, true);
+  assert.equal(liveCancelBtn.isConnected, true);
+  assert.equal(liveFeedback.isConnected, true);
+  assert.equal(liveSaveBtn.disabled, false);
+  assert.equal(liveCancelBtn.disabled, false);
+  assert.equal(liveFeedback.classList.contains('is-error'), true);
+  assert.equal(liveFeedback.textContent, '检测到更新的配置变更，请核对后重试保存');
   handle.dispose();
 });
 
@@ -1219,6 +1224,8 @@ test('r1: testBtn/saveBtn invalidates pending model fetch, finishListModels pres
   assert.equal(pickerPanel.hidden, false);
   const options = [...pickerList.querySelectorAll<HTMLButtonElement>('[role="option"]')];
   assert.equal(options.length, 3);
+  assert.equal(options[0].title, 'alpha-very-long-unbroken-model-identifier-0001');
+  assert.equal(options[0].getAttribute('title'), 'alpha-very-long-unbroken-model-identifier-0001');
   const focusedIds: string[] = [];
   for (const opt of options) {
     opt.focus = () => {
@@ -1295,7 +1302,7 @@ test('r1: inFlightQuickTestIds survives edit re-render, Escape closes Popconfirm
     model: 'gpt-4o-mini',
     reasoning: 'default',
   };
-  const testGate = deferred<ExtensionResponse | null>();
+  const testGates: Array<ReturnType<typeof deferred<ExtensionResponse | null>>> = [];
   let probeCalls = 0;
 
   const handle = await bindSettingsPanel(panel, {
@@ -1310,7 +1317,9 @@ test('r1: inFlightQuickTestIds survives edit re-render, Escape closes Popconfirm
       }
       if (message.type === 'TEST_OPENAI_CONNECTION') {
         probeCalls += 1;
-        return testGate.promise;
+        const gate = deferred<ExtensionResponse | null>();
+        testGates.push(gate);
+        return gate.promise;
       }
       return Promise.resolve(null);
     },
@@ -1338,28 +1347,45 @@ test('r1: inFlightQuickTestIds survives edit re-render, Escape closes Popconfirm
   rebuiltQuickBtn.click();
   assert.equal(probeCalls, 1);
 
-  testGate.resolve({
+  testGates[0].resolve({
     ok: true,
     openaiTest: { connected: true, baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini' },
   });
   await settle();
-  assert.equal(rebuiltQuickBtn.disabled, false);
-  assert.equal(rebuiltQuickBtn.querySelector('.btn-text')?.textContent, '测试');
+  const liveQuickBtn = findEl<HTMLButtonElement>(panel, 'button[data-action="quick-test"]');
+  assert.equal(liveQuickBtn.isConnected, true);
+  assert.equal(liveQuickBtn.disabled, false);
+  assert.equal(liveQuickBtn.querySelector('.btn-text')?.textContent, '测试');
 
-  // Escape closes Popconfirm with preventDefault + stopPropagation (outer container receives nothing).
+  // Clicking inline quick-test again after settle issues a real second probe.
+  liveQuickBtn.click();
+  assert.equal(probeCalls, 2);
+  testGates[1].resolve({
+    ok: true,
+    openaiTest: { connected: true, baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini' },
+  });
+  await settle();
+
+  // Escape closes Popconfirm with preventDefault + stopPropagation and returns focus to delete button.
   let outerEscapeCount = 0;
   outer.addEventListener('keydown', (event) => {
     if ((event as KeyboardEvent).key === 'Escape') {
       outerEscapeCount += 1;
     }
   });
-  findEl<HTMLButtonElement>(panel, 'button[data-action="delete-model"]').click();
+  const delBtn = findEl<HTMLButtonElement>(panel, 'button[data-action="delete-model"]');
+  let delBtnFocused = false;
+  delBtn.focus = () => {
+    delBtnFocused = true;
+  };
+  delBtn.click();
   const pop = findEl<HTMLElement>(panel, '.popconfirm');
   assert.equal(pop.hidden, false);
   const escEvent = emitKeydown(DomEvent, pop, 'Escape');
   assert.equal(pop.hidden, true);
   assert.equal(escEvent.defaultPrevented, true);
   assert.equal(outerEscapeCount, 0);
+  assert.equal(delBtnFocused, true);
 
   // When no Popconfirm is open, Escape bubbles normally to outer container.
   emitKeydown(DomEvent, panel, 'Escape');
@@ -1418,10 +1444,10 @@ test('r1: committedTheme rolls back rapid failures, defers storage flash during 
   assert.equal(setGates.length, 2);
   assert.equal(doc.documentElement.getAttribute('data-theme'), null);
 
-  // Remote storage.onChanged while writes are in flight updates committedTheme without flashing UI.
+  // Remote storage.onChanged ('dark', distinct from initial 'light') updates committedTheme without flashing UI.
   assert.ok(storageListener);
   const triggerStorage: PanelStorageChangeListener = storageListener;
-  triggerStorage({ [STORAGE_KEYS.THEME]: { newValue: 'light' } }, 'local');
+  triggerStorage({ [STORAGE_KEYS.THEME]: { newValue: 'dark' } }, 'local');
   assert.equal(doc.documentElement.getAttribute('data-theme'), null);
 
   setGates[0].resolve({ ok: false, error: 'FAIL_1' });
@@ -1430,7 +1456,165 @@ test('r1: committedTheme rolls back rapid failures, defers storage flash during 
 
   setGates[1].resolve({ ok: false, error: 'FAIL_2' });
   await settle();
+  assert.equal(doc.documentElement.getAttribute('data-theme'), 'dark');
+  assert.equal(findEl<HTMLButtonElement>(doc, 'button[data-theme-choice="dark"]').getAttribute('aria-pressed'), 'true');
+  handle.dispose();
+});
+
+test('r2: saving edited model invalidates its in-flight quick-test', async () => {
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const profile = makeProfile('e1', { name: 'Alpha', model: 'old-model' });
+  const quickTestGate = deferred<ExtensionResponse | null>();
+
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    requestHostPermissionFn: async () => true,
+    sendMessage: (message) => {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') {
+        return Promise.resolve({ ok: true, openaiModels: { version: 2, activeId: 'e1', profiles: [profile] } });
+      }
+      if (message.type === 'TEST_OPENAI_CONNECTION') return quickTestGate.promise;
+      if (message.type === 'SET_OPENAI_MODELS') {
+        return Promise.resolve({ ok: true, openaiModels: message.store });
+      }
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+
+  findEl<HTMLButtonElement>(doc, 'button[data-action="quick-test"]').click();
+  await settle();
+  findEl<HTMLButtonElement>(doc, 'button[data-action="edit-model"]').click();
+  const modelInput = findEl<HTMLInputElement>(doc, '.editor-card input[name="model-id"]');
+  modelInput.value = 'new-model';
+  findEl<HTMLButtonElement>(doc, '.editor-card button[data-action="save-model"]').click();
+  await settle();
+  await settle();
+
+  const quickBtnAfterSave = findEl<HTMLButtonElement>(doc, 'button[data-action="quick-test"]');
+  assert.equal(quickBtnAfterSave.disabled, false);
+  assert.equal(quickBtnAfterSave.querySelector('.btn-text')?.textContent, '测试');
+
+  // Resolving the obsolete quick-test must not report success against the newly saved config.
+  quickTestGate.resolve({
+    ok: true,
+    openaiTest: { connected: true, baseUrl: profile.baseUrl, model: 'old-model' },
+  });
+  await settle();
+  const status = findEl<HTMLElement>(doc, '#models-status-feedback');
+  assert.equal(status.classList.contains('is-success'), false);
+  assert.equal(status.textContent, '');
+  assert.doesNotMatch(findEl<HTMLElement>(doc, '#xat-toast').textContent ?? '', /连接成功/u);
+  handle.dispose();
+});
+
+test('r2: stale activateProfile re-renders updated list DOM and shows neutral hint', async () => {
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const p1 = makeProfile('s1', { name: 'One' });
+  const p2 = makeProfile('s2', { name: 'Two' });
+  const p3 = makeProfile('s3', { name: 'Three' });
+  const activateGate = deferred<ExtensionResponse | null>();
+  const fallbackWrites: OpenAIModelsStore[] = [];
+  let storageListener: PanelStorageChangeListener | null = null;
+
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    addStorageChangeListener: (listener) => {
+      storageListener = listener;
+    },
+    removeStorageChangeListener: () => {
+      storageListener = null;
+    },
+    sendMessage: (message) => {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') {
+        return Promise.resolve({ ok: true, openaiModels: { version: 2, activeId: 's1', profiles: [p1, p2] } });
+      }
+      if (message.type === 'SET_OPENAI_MODELS') return activateGate.promise;
+      return Promise.resolve(null);
+    },
+    writeOpenAIModelsStoreFn: async (next) => {
+      fallbackWrites.push(next);
+      return next;
+    },
+  });
+  await settle();
+
+  doc.querySelectorAll<HTMLElement>('.model-select-area')[1].click();
+  assert.ok(storageListener);
+  const triggerStorage: PanelStorageChangeListener = storageListener;
+  triggerStorage({ [STORAGE_KEYS.OPENAI_MODELS]: { newValue: { version: 2, activeId: 's3', profiles: [p1, p3] } } }, 'local');
+
+  activateGate.resolve(null);
+  await settle();
+  await settle();
+
+  assert.equal(fallbackWrites.length, 0);
+  assert.equal(doc.querySelector('.model-item[data-model-id="s2"]'), null);
+  assert.equal(doc.querySelector('.model-item[data-model-id="s3"]')?.getAttribute('data-active'), 'true');
+  assert.equal(findEl<HTMLElement>(doc, '#models-count-badge').textContent, '2');
+  assert.equal(findEl<HTMLElement>(doc, '#summary-model-name').textContent, 'Three');
+  assert.equal(findEl<HTMLElement>(doc, '#models-status-feedback').textContent, '模型列表已更新，请重新选择启用模型');
+  handle.dispose();
+});
+
+test('r2: cross-window theme update received during local SET_THEME applies after write settles', async () => {
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const setGates: Array<ReturnType<typeof deferred<ExtensionResponse | null>>> = [];
+  let storageListener: PanelStorageChangeListener | null = null;
+
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    addStorageChangeListener: (listener) => {
+      storageListener = listener;
+    },
+    removeStorageChangeListener: () => {
+      storageListener = null;
+    },
+    sendMessage: (message) => {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_OPENAI_MODELS') return Promise.resolve({ ok: true, openaiModels: EMPTY_OPENAI_MODELS_STORE });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'SET_THEME') {
+        const gate = deferred<ExtensionResponse | null>();
+        setGates.push(gate);
+        return gate.promise;
+      }
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+
+  // Panel A switches to dark; while in flight, Panel B persists light via storage.onChanged.
+  findEl<HTMLButtonElement>(doc, 'button[data-theme-choice="dark"]').click();
+  assert.equal(doc.documentElement.getAttribute('data-theme'), 'dark');
+  assert.ok(storageListener);
+  const triggerStorage: PanelStorageChangeListener = storageListener;
+  triggerStorage({ [STORAGE_KEYS.THEME]: { newValue: 'light' } }, 'local');
+  assert.equal(doc.documentElement.getAttribute('data-theme'), 'dark');
+
+  // Panel A's stale ok response settles -> pendingRemoteTheme ('light') wins and updates committedTheme.
+  setGates[0].resolve({ ok: true, theme: 'dark' });
+  await settle();
   assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
   assert.equal(findEl<HTMLButtonElement>(doc, 'button[data-theme-choice="light"]').getAttribute('aria-pressed'), 'true');
+
+  // Subsequent failed local switch rolls back to committed 'light' (not stale 'dark').
+  findEl<HTMLButtonElement>(doc, 'button[data-theme-choice="system"]').click();
+  setGates[1].resolve({ ok: false, error: 'FAIL_AFTER_REMOTE' });
+  await settle();
+  assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
   handle.dispose();
 });
