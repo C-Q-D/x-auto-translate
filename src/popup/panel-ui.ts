@@ -1259,6 +1259,9 @@ export async function bindSettingsPanel(
   let disposed = false;
   let activeTab: SettingsPanelTab = 'general';
   let currentTheme: PanelTheme = DEFAULT_PANEL_THEME;
+  let committedTheme: PanelTheme = DEFAULT_PANEL_THEME;
+  let themeLoaded = false;
+  let themePendingWriteCount = 0;
   let themeLoadSeq = 0;
   let themeWriteSeq = 0;
   let latestThemeCommittedSeq = 0;
@@ -1462,9 +1465,9 @@ export async function bindSettingsPanel(
     if (disposed || choice === currentTheme) {
       return;
     }
-    const previousTheme = currentTheme;
     themeWriteSeq += 1;
     const seq = themeWriteSeq;
+    themePendingWriteCount += 1;
     applyThemeUi(choice, true);
 
     let sendPromise: Promise<ExtensionResponse | null | undefined>;
@@ -1485,6 +1488,8 @@ export async function bindSettingsPanel(
         }
       } catch {
         outcome = 'failed';
+      } finally {
+        themePendingWriteCount -= 1;
       }
 
       if (disposed || outcome === 'stale') {
@@ -1493,11 +1498,13 @@ export async function bindSettingsPanel(
       if (outcome === 'saved') {
         if (seq > latestThemeCommittedSeq) {
           latestThemeCommittedSeq = seq;
+          committedTheme = choice;
+          themeLoaded = true;
         }
         return;
       }
       if (seq === themeWriteSeq) {
-        applyThemeUi(previousTheme, false);
+        applyThemeUi(committedTheme, false);
         showToast('主题保存失败，请稍后重试', true);
       }
     })();
@@ -1514,11 +1521,21 @@ export async function bindSettingsPanel(
       disposed ||
       seq !== themeLoadSeq ||
       themeWriteSeq !== startWriteSeq ||
-      storageThemeUpdateSeq !== startStorageSeq
+      storageThemeUpdateSeq !== startStorageSeq ||
+      themePendingWriteCount > 0
     ) {
       return;
     }
-    applyThemeUi(result.ok ? result.value : result.fallback, false);
+    if (result.ok) {
+      committedTheme = result.value;
+      themeLoaded = true;
+      applyThemeUi(result.value, false);
+      return;
+    }
+    if (!themeLoaded) {
+      committedTheme = result.fallback;
+      applyThemeUi(result.fallback, false);
+    }
   };
 
   const tabButtons: HTMLButtonElement[] = [tabGeneral, tabModels];
@@ -1578,7 +1595,7 @@ export async function bindSettingsPanel(
             { duration: 280, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
           );
         } catch {
-          // Ignore environments with stubbed WAAPI animate().
+          return;
         }
       }
     }
@@ -2034,7 +2051,11 @@ export async function bindSettingsPanel(
       const parsedTheme = parsePanelTheme(changes[STORAGE_KEYS.THEME]?.newValue);
       if (parsedTheme !== null) {
         storageThemeUpdateSeq += 1;
-        applyThemeUi(parsedTheme, activeTab === 'general');
+        committedTheme = parsedTheme;
+        themeLoaded = true;
+        if (themePendingWriteCount === 0) {
+          applyThemeUi(parsedTheme, activeTab === 'general');
+        }
       }
     }
 
@@ -2153,7 +2174,12 @@ export async function bindSettingsPanel(
 
   const handleTabGeneralClick = (): void => selectTab('general', true);
   const handleTabModelsClick = (): void => selectTab('models', true);
-  const handleGotoModelsClick = (): void => selectTab('models', true);
+  const handleGotoModelsClick = (): void => {
+    selectTab('models', true);
+    if (typeof tabModels.focus === 'function') {
+      tabModels.focus();
+    }
+  };
 
   // Use event.target.closest('[role="tab"]') for closed Shadow DOM safety instead of global focus lookup.
   const handleTabsKeyDown = (event: Event): void => {

@@ -935,15 +935,18 @@ test('dispose() symmetrically unbinds resize, matchMedia.change, storage.onChang
   let mqCount = 0;
   let storageCount = 0;
   let rootClickCount = 0;
+  let rootKeydownCount = 0;
 
   const origAdd = panel.addEventListener.bind(panel);
   const origRemove = panel.removeEventListener.bind(panel);
   panel.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
     if (type === 'click') rootClickCount += 1;
+    if (type === 'keydown') rootKeydownCount += 1;
     return origAdd(type, listener, options);
   }) as HTMLElement['addEventListener'];
   panel.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
     if (type === 'click') rootClickCount -= 1;
+    if (type === 'keydown') rootKeydownCount -= 1;
     return origRemove(type, listener, options);
   }) as HTMLElement['removeEventListener'];
 
@@ -991,10 +994,443 @@ test('dispose() symmetrically unbinds resize, matchMedia.change, storage.onChang
   assert.equal(mqCount, 1);
   assert.equal(storageCount, 1);
   assert.equal(rootClickCount, 1);
+  assert.equal(rootKeydownCount, 1);
 
   handle.dispose();
   assert.equal(resizeCount, 0);
   assert.equal(mqCount, 0);
   assert.equal(storageCount, 0);
   assert.equal(rootClickCount, 0);
+  assert.equal(rootKeydownCount, 0);
+});
+
+test('r1: !loaded blocks add-model and dual-read load failure shows sanitized error without empty-state spoof', async () => {
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const loadGate = deferred<ExtensionResponse | null>();
+  const writes: OpenAIModelsStore[] = [];
+
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    sendMessage: (message) => {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') return loadGate.promise;
+      if (message.type === 'SET_OPENAI_MODELS') {
+        writes.push(message.store);
+        return Promise.resolve({ ok: true, openaiModels: message.store });
+      }
+      return Promise.resolve(null);
+    },
+    readOpenAIModelsStoreFn: async () => {
+      throw new Error('RAW_STORAGE_FAIL');
+    },
+  });
+
+  const addBtn = findEl<HTMLButtonElement>(doc, '#add-model-btn');
+  const emptyState = findEl<HTMLElement>(doc, '#models-empty');
+  assert.equal(addBtn.disabled, true);
+  assert.equal(emptyState.hidden, true);
+  addBtn.click();
+  assert.equal(doc.querySelector('.editor-card'), null);
+
+  loadGate.resolve(null);
+  await settle();
+  await settle();
+
+  assert.equal(addBtn.disabled, true);
+  assert.equal(emptyState.hidden, true);
+  const status = findEl<HTMLElement>(doc, '#models-status-feedback');
+  assert.equal(status.classList.contains('is-error'), true);
+  assert.equal(status.textContent, '读取模型列表失败，请重新打开设置面板后重试');
+  assert.doesNotMatch(status.textContent ?? '', /RAW_STORAGE_FAIL/);
+  addBtn.click();
+  assert.equal(doc.querySelector('.editor-card'), null);
+  assert.equal(writes.length, 0);
+  handle.dispose();
+});
+
+test('r1: savingEditor/pendingWriteCount blocks concurrent edits and unlocks form on stale fallback outcome', async () => {
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const p1: OpenAIModelProfile = {
+    id: 'p1',
+    name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    apiKey: 'sk-test-111',
+    model: 'deepseek-chat',
+    reasoning: 'default',
+  };
+  const p2: OpenAIModelProfile = {
+    id: 'p2',
+    name: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-test-222',
+    model: 'gpt-4o-mini',
+    reasoning: 'off',
+  };
+  const saveGate = deferred<ExtensionResponse | null>();
+  const sentSaves: OpenAIModelsStore[] = [];
+  const fallbackWrites: OpenAIModelsStore[] = [];
+  let storageListener: PanelStorageChangeListener | null = null;
+
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    addStorageChangeListener: (listener) => {
+      storageListener = listener;
+    },
+    removeStorageChangeListener: () => {
+      storageListener = null;
+    },
+    sendMessage: (message) => {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') {
+        return Promise.resolve({ ok: true, openaiModels: { version: 2, activeId: 'p1', profiles: [p1, p2] } });
+      }
+      if (message.type === 'SET_OPENAI_MODELS') {
+        sentSaves.push(message.store);
+        return saveGate.promise;
+      }
+      return Promise.resolve(null);
+    },
+    writeOpenAIModelsStoreFn: async (next) => {
+      fallbackWrites.push(next);
+      return next;
+    },
+  });
+  await settle();
+
+  const editBtns = [...doc.querySelectorAll<HTMLButtonElement>('button[data-action="edit-model"]')];
+  editBtns[0].click();
+  const saveBtn = findEl<HTMLButtonElement>(doc, 'button[data-action="save-model"]');
+  const cancelBtn = findEl<HTMLButtonElement>(doc, 'button[data-action="cancel-model"]');
+  const feedback = findEl<HTMLElement>(doc, '.editor-feedback');
+
+  saveBtn.click();
+  assert.equal(sentSaves.length, 1);
+  assert.equal(saveBtn.disabled, true);
+  assert.equal(cancelBtn.disabled, true);
+
+  // Concurrent activate, delete popconfirm, edit, and add are all blocked while saving.
+  doc.querySelectorAll<HTMLElement>('.model-select-area')[1].click();
+  doc.querySelectorAll<HTMLButtonElement>('button[data-action="delete-model"]')[1].click();
+  editBtns[1].click();
+  findEl<HTMLButtonElement>(doc, '#add-model-btn').click();
+  assert.equal(sentSaves.length, 1);
+  assert.equal(doc.querySelectorAll<HTMLElement>('.popconfirm')[1].hidden, true);
+
+  // Remote storage change arrives before SW returns null -> fallback marks save stale and unlocks form.
+  assert.ok(storageListener);
+  const triggerStorage: PanelStorageChangeListener = storageListener;
+  triggerStorage({ [STORAGE_KEYS.OPENAI_MODELS]: { newValue: { version: 2, activeId: 'p2', profiles: [p1, p2] } } }, 'local');
+  saveGate.resolve(null);
+  await settle();
+  await settle();
+
+  assert.equal(fallbackWrites.length, 0);
+  assert.equal(saveBtn.disabled, false);
+  assert.equal(cancelBtn.disabled, false);
+  assert.equal(feedback.classList.contains('is-error'), true);
+  assert.equal(feedback.textContent, '检测到更新的配置变更，请核对后重试保存');
+  handle.dispose();
+});
+
+test('r1: testBtn/saveBtn invalidates pending model fetch, finishListModels preserves model invalid state, picker keyboard nav & ellipsis CSS', async () => {
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const DomEvent = parsed.Event as unknown as typeof Event;
+  const listGate = deferred<ExtensionResponse | null>();
+  const testGate = deferred<ExtensionResponse | null>();
+  const saveGate = deferred<ExtensionResponse | null>();
+  const listGateSave = deferred<ExtensionResponse | null>();
+  let listCalls = 0;
+
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    requestHostPermissionFn: async () => true,
+    sendMessage: (message) => {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') return Promise.resolve({ ok: true, openaiModels: EMPTY_OPENAI_MODELS_STORE });
+      if (message.type === 'LIST_OPENAI_MODELS') {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return Promise.resolve({
+            ok: false,
+            error: 'OPENAI_NETWORK_ERROR',
+            openaiError: { code: 'OPENAI_NETWORK_ERROR', message: '网络连接失败' },
+          });
+        }
+        if (listCalls === 2) {
+          return Promise.resolve({
+            ok: true,
+            openaiModelList: {
+              models: [
+                { id: 'alpha-very-long-unbroken-model-identifier-0001', chat: true },
+                { id: 'beta-model', chat: true },
+                { id: 'gamma-model', chat: true },
+              ],
+              truncated: false,
+            },
+          });
+        }
+        return listCalls === 3 ? listGate.promise : listGateSave.promise;
+      }
+      if (message.type === 'TEST_OPENAI_CONNECTION') return testGate.promise;
+      if (message.type === 'SET_OPENAI_MODELS') return saveGate.promise;
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+
+  findEl<HTMLButtonElement>(doc, '#empty-add-btn').click();
+  const urlInput = findEl<HTMLInputElement>(doc, 'input[name="model-base-url"]');
+  const keyInput = findEl<HTMLInputElement>(doc, 'input[name="model-api-key"]');
+  const modelInput = findEl<HTMLInputElement>(doc, 'input[name="model-id"]');
+  const fetchBtn = findEl<HTMLButtonElement>(doc, 'button[data-action="fetch-models"]');
+  const testBtn = findEl<HTMLButtonElement>(doc, 'button[data-action="test-model"]');
+  const saveBtn = findEl<HTMLButtonElement>(doc, 'button[data-action="save-model"]');
+  const pickerPanel = findEl<HTMLElement>(doc, '.model-picker-panel');
+  const pickerList = findEl<HTMLElement>(doc, '.picker-list');
+
+  urlInput.value = 'https://api.example.test/v1';
+  keyInput.value = 'sk-valid-key';
+  // Trigger missing model highlight first.
+  testBtn.click();
+  assert.equal(modelInput.getAttribute('aria-invalid'), 'true');
+
+  // Network error on LIST_OPENAI_MODELS must NOT clear modelInput aria-invalid="true".
+  fetchBtn.click();
+  await settle();
+  await settle();
+  assert.equal(modelInput.getAttribute('aria-invalid'), 'true');
+
+  // Fetch models and verify ArrowDown/ArrowUp/Home/End focus navigation on pickerList.
+  fetchBtn.click();
+  await settle();
+  await settle();
+  assert.equal(pickerPanel.hidden, false);
+  const options = [...pickerList.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+  assert.equal(options.length, 3);
+  const focusedIds: string[] = [];
+  for (const opt of options) {
+    opt.focus = () => {
+      focusedIds.push(opt.getAttribute('data-model-option') ?? '');
+    };
+  }
+  emitKeydown(DomEvent, options[0], 'ArrowDown');
+  emitKeydown(DomEvent, options[1], 'End');
+  emitKeydown(DomEvent, options[2], 'Home');
+  emitKeydown(DomEvent, options[0], 'ArrowUp');
+  assert.deepEqual(focusedIds, [
+    'beta-model',
+    'gamma-model',
+    'alpha-very-long-unbroken-model-identifier-0001',
+    'gamma-model',
+  ]);
+
+  // Start a 3rd pending fetch, then click testBtn -> invalidates fetch and closes picker; stale option click ignored.
+  modelInput.value = 'manual-model';
+  fetchBtn.click();
+  await settle();
+  testBtn.click();
+  assert.equal(pickerPanel.hidden, true);
+  options[1].click();
+  assert.equal(modelInput.value, 'manual-model');
+
+  listGate.resolve({
+    ok: true,
+    openaiModelList: { models: [{ id: 'stale-model', chat: true }], truncated: false },
+  });
+  await settle();
+  assert.equal(pickerPanel.hidden, true);
+
+  testGate.resolve({
+    ok: true,
+    openaiTest: { connected: true, baseUrl: 'https://api.example.test/v1', model: 'manual-model' },
+  });
+  await settle();
+  await settle();
+
+  // Start a 4th pending fetch, then click saveBtn -> invalidates fetch and blocks stale picker re-open.
+  fetchBtn.click();
+  await settle();
+  saveBtn.click();
+  listGateSave.resolve({
+    ok: true,
+    openaiModelList: { models: [{ id: 'stale-after-save', chat: true }], truncated: false },
+  });
+  await settle();
+  assert.equal(pickerPanel.hidden, true);
+  saveGate.resolve({ ok: false, error: 'SAVE_FAIL' });
+  await settle();
+
+  // Verify ellipsis CSS rule and SETTINGS_PANEL_CSS LF byte parity.
+  assert.match(popupCss, /\.picker-option-id[\s\S]*text-overflow:\s*ellipsis/u);
+  assert.equal(SETTINGS_PANEL_CSS.replace(/\r\n/g, '\n'), popupCss.replace(/\r\n/g, '\n'));
+  handle.dispose();
+});
+
+test('r1: inFlightQuickTestIds survives edit re-render, Escape closes Popconfirm only, goto-models focuses tabModels', async () => {
+  const parsed = parseHTML('<!doctype html><html><body></body></html>');
+  const doc = parsed.document as unknown as Document;
+  const DomEvent = parsed.Event as unknown as typeof Event;
+  const outer = doc.createElement('div');
+  const panel = buildSettingsPanelElement(doc, { mode: 'modal' });
+  outer.append(panel);
+  doc.body.append(outer);
+
+  const profile: OpenAIModelProfile = {
+    id: 'q1',
+    name: 'QuickModel',
+    baseUrl: 'https://api.example.test/v1',
+    apiKey: 'sk-quick',
+    model: 'gpt-4o-mini',
+    reasoning: 'default',
+  };
+  const testGate = deferred<ExtensionResponse | null>();
+  let probeCalls = 0;
+
+  const handle = await bindSettingsPanel(panel, {
+    mode: 'modal',
+    offlinePacks: null,
+    sendMessage: (message) => {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') {
+        return Promise.resolve({ ok: true, openaiModels: { version: 2, activeId: 'q1', profiles: [profile] } });
+      }
+      if (message.type === 'TEST_OPENAI_CONNECTION') {
+        probeCalls += 1;
+        return testGate.promise;
+      }
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+
+  // #goto-models-btn transfers focus to #tab-models.
+  const tabModels = findEl<HTMLButtonElement>(panel, '#tab-models');
+  let tabModelsFocused = false;
+  tabModels.focus = () => {
+    tabModelsFocused = true;
+  };
+  findEl<HTMLButtonElement>(panel, '#goto-models-btn').click();
+  assert.equal(tabModelsFocused, true);
+  assert.equal(tabModels.getAttribute('aria-selected'), 'true');
+
+  // Start quick-test, click edit to force renderModels(), verify new button remains disabled & blocks duplicate probe.
+  findEl<HTMLButtonElement>(panel, 'button[data-action="quick-test"]').click();
+  assert.equal(probeCalls, 1);
+  findEl<HTMLButtonElement>(panel, 'button[data-action="edit-model"]').click();
+  const rebuiltQuickBtn = findEl<HTMLButtonElement>(panel, 'button[data-action="quick-test"]');
+  assert.equal(rebuiltQuickBtn.disabled, true);
+  assert.equal(rebuiltQuickBtn.getAttribute('aria-busy'), 'true');
+  assert.equal(rebuiltQuickBtn.querySelector('.btn-text')?.textContent, '测试中…');
+  rebuiltQuickBtn.click();
+  assert.equal(probeCalls, 1);
+
+  testGate.resolve({
+    ok: true,
+    openaiTest: { connected: true, baseUrl: 'https://api.example.test/v1', model: 'gpt-4o-mini' },
+  });
+  await settle();
+  assert.equal(rebuiltQuickBtn.disabled, false);
+  assert.equal(rebuiltQuickBtn.querySelector('.btn-text')?.textContent, '测试');
+
+  // Escape closes Popconfirm with preventDefault + stopPropagation (outer container receives nothing).
+  let outerEscapeCount = 0;
+  outer.addEventListener('keydown', (event) => {
+    if ((event as KeyboardEvent).key === 'Escape') {
+      outerEscapeCount += 1;
+    }
+  });
+  findEl<HTMLButtonElement>(panel, 'button[data-action="delete-model"]').click();
+  const pop = findEl<HTMLElement>(panel, '.popconfirm');
+  assert.equal(pop.hidden, false);
+  const escEvent = emitKeydown(DomEvent, pop, 'Escape');
+  assert.equal(pop.hidden, true);
+  assert.equal(escEvent.defaultPrevented, true);
+  assert.equal(outerEscapeCount, 0);
+
+  // When no Popconfirm is open, Escape bubbles normally to outer container.
+  emitKeydown(DomEvent, panel, 'Escape');
+  assert.equal(outerEscapeCount, 1);
+  handle.dispose();
+});
+
+test('r1: committedTheme rolls back rapid failures, defers storage flash during write, and keeps explicit theme on load failure', async () => {
+  const parsed = parseHTML(popupHtml);
+  const doc = parsed.document as unknown as Document;
+  const setGates: Array<ReturnType<typeof deferred<ExtensionResponse | null>>> = [];
+  let storageListener: PanelStorageChangeListener | null = null;
+  let getThemeMode: 'ok' | 'fail' = 'ok';
+
+  const handle = await bindSettingsPanel(doc, {
+    mode: 'window',
+    offlinePacks: null,
+    addStorageChangeListener: (listener) => {
+      storageListener = listener;
+    },
+    removeStorageChangeListener: () => {
+      storageListener = null;
+    },
+    readPanelThemeFn: async () => {
+      throw new Error('THEME_READ_FAIL');
+    },
+    sendMessage: (message) => {
+      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
+      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
+      if (message.type === 'GET_OPENAI_MODELS') return Promise.resolve({ ok: true, openaiModels: EMPTY_OPENAI_MODELS_STORE });
+      if (message.type === 'GET_THEME') {
+        return getThemeMode === 'ok' ? Promise.resolve({ ok: true, theme: 'light' }) : Promise.resolve(null);
+      }
+      if (message.type === 'SET_THEME') {
+        const gate = deferred<ExtensionResponse | null>();
+        setGates.push(gate);
+        return gate.promise;
+      }
+      return Promise.resolve(null);
+    },
+  });
+  await settle();
+  assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
+
+  // Dual-path loadTheme failure after themeLoaded === true must NOT reset explicit 'light' back to 'system'.
+  getThemeMode = 'fail';
+  await handle.refresh();
+  await settle();
+  assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
+
+  // Rapid click dark -> system while both writes stay pending and then fail -> rolls back to committed 'light'.
+  const darkBtn = findEl<HTMLButtonElement>(doc, 'button[data-theme-choice="dark"]');
+  const sysBtn = findEl<HTMLButtonElement>(doc, 'button[data-theme-choice="system"]');
+  darkBtn.click();
+  sysBtn.click();
+  assert.equal(setGates.length, 2);
+  assert.equal(doc.documentElement.getAttribute('data-theme'), null);
+
+  // Remote storage.onChanged while writes are in flight updates committedTheme without flashing UI.
+  assert.ok(storageListener);
+  const triggerStorage: PanelStorageChangeListener = storageListener;
+  triggerStorage({ [STORAGE_KEYS.THEME]: { newValue: 'light' } }, 'local');
+  assert.equal(doc.documentElement.getAttribute('data-theme'), null);
+
+  setGates[0].resolve({ ok: false, error: 'FAIL_1' });
+  await settle();
+  assert.equal(doc.documentElement.getAttribute('data-theme'), null);
+
+  setGates[1].resolve({ ok: false, error: 'FAIL_2' });
+  await settle();
+  assert.equal(doc.documentElement.getAttribute('data-theme'), 'light');
+  assert.equal(findEl<HTMLButtonElement>(doc, 'button[data-theme-choice="light"]').getAttribute('aria-pressed'), 'true');
+  handle.dispose();
 });

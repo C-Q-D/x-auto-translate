@@ -397,11 +397,22 @@ test('model listing accepts exactly 512 KB and cancels an oversized response str
   assert.equal(refused.error.message, '接口未返回有效的模型列表（或列表过大），可直接手动输入模型名');
 });
 
+test('model listing accepts null and false top-level error values with valid model data', async () => {
+  for (const error of [null, false]) {
+    const result = await listOpenAIModels(legacy, {
+      fetchFn: async () => Response.json({ error, data: [{ id: 'gpt-5.2' }] }),
+    });
+    assert.deepEqual(result, { ok: true, data: { models: [{ id: 'gpt-5.2', chat: true }] } });
+  }
+});
+
 test('model listing rejects malformed data and uses fixed list-specific HTTP messages', async () => {
   const invalidMessage = '接口未返回有效的模型列表（或列表过大），可直接手动输入模型名';
   const cases: Array<[Response, OpenAIErrorCode, string]> = [
     [Response.json({ error: { message: secret }, data: [] }), 'OPENAI_INVALID_RESPONSE', invalidMessage],
-    [Response.json({ error: null, data: [] }), 'OPENAI_INVALID_RESPONSE', invalidMessage],
+    [Response.json({ error: true, data: [] }), 'OPENAI_INVALID_RESPONSE', invalidMessage],
+    [Response.json({ error: '', data: [] }), 'OPENAI_INVALID_RESPONSE', invalidMessage],
+    [Response.json({ error: 0, data: [] }), 'OPENAI_INVALID_RESPONSE', invalidMessage],
     [Response.json({ data: { id: secret } }), 'OPENAI_INVALID_RESPONSE', invalidMessage],
     [new Response('<html>' + secret, { headers: { 'Content-Type': 'text/html' } }), 'OPENAI_INVALID_RESPONSE', invalidMessage],
     [Response.json({ error: { message: secret } }, { status: 404 }), 'OPENAI_MODEL_OR_ENDPOINT_NOT_FOUND',
@@ -457,8 +468,23 @@ test('theme messages default to system, persist all three modes in arrival order
   assert.equal(await readPanelTheme(), 'system');
 
   const modes = ['dark', 'light', 'system'] as const;
-  assert.deepEqual(await Promise.all(modes.map((theme) => handleMessage({ type: 'SET_THEME', theme }, area))),
-    modes.map((theme) => ({ ok: true, theme })));
+  const firstWrite = held<void>();
+  const attempts: unknown[] = [];
+  const set = area.set;
+  area.set = async (items) => {
+    attempts.push(items[STORAGE_KEYS.THEME]);
+    if (attempts.length === 1) await firstWrite.promise;
+    await set(items);
+  };
+  const pending = Promise.all(modes.map((theme) => handleMessage({ type: 'SET_THEME', theme }, area)));
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(attempts, ['dark']);
+    assert.deepEqual(writes, []);
+  } finally {
+    firstWrite.resolve();
+  }
+  assert.deepEqual(await pending, modes.map((theme) => ({ ok: true, theme })));
   assert.deepEqual(writes, modes.map((theme) => ({ [STORAGE_KEYS.THEME]: theme })));
   assert.deepEqual(PANEL_THEMES, ['system', 'light', 'dark']);
   assert.deepEqual(await handleMessage({ type: 'SET_THEME', theme: 'sepia' }, area),

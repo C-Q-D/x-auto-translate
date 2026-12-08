@@ -1315,13 +1315,14 @@ test('V2 DOM parity between popup.html and buildSettingsPanelElement, plus norma
   }
 });
 
-test('OpenAI V2 initial load is non-blocking, validates payload shape, falls back safely and keeps new editor draft', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
+test('OpenAI V2 initial load is non-blocking, gates add while loading, validates payload shape, falls back safely and keeps new editor draft', async () => {
+  const { parseHTML, popupHtml, bindSettingsPanel, EMPTY_OPENAI_MODELS_STORE } = await loadUiModules();
   const parsed = parseHTML(popupHtml);
   const doc = parsed.document as unknown as Document;
   const DomEvent = parsed.Event as unknown as typeof Event;
 
   const modelsGate = held<ExtensionResponse>();
+  let getModelsCount = 0;
   const savedStores: unknown[] = [];
   const handle = await bindSettingsPanel(doc, {
     mode: 'window',
@@ -1330,7 +1331,12 @@ test('OpenAI V2 initial load is non-blocking, validates payload shape, falls bac
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
       if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
-      if (message.type === 'GET_OPENAI_MODELS') return modelsGate.promise;
+      if (message.type === 'GET_OPENAI_MODELS') {
+        getModelsCount += 1;
+        return getModelsCount === 1
+          ? modelsGate.promise
+          : Promise.resolve({ ok: true, openaiModels: sampleV2Store });
+      }
       if (message.type === 'SET_OPENAI_MODELS') {
         savedStores.push(message.store);
         return Promise.resolve({ ok: true, openaiModels: message.store });
@@ -1342,15 +1348,27 @@ test('OpenAI V2 initial load is non-blocking, validates payload shape, falls bac
   assert.equal(findUiEl<HTMLInputElement>(doc, '#master-toggle').disabled, false);
   assert.equal(findUiEl<HTMLInputElement>(doc, '#batch-size-input').disabled, false);
 
-  // Opening the new-model editor while GET_OPENAI_MODELS is still pending keeps the draft intact.
+  // While GET_OPENAI_MODELS is still pending (!loaded), add-model is disabled and blocked.
+  const addBtn = findUiEl<HTMLButtonElement>(doc, '#add-model-btn');
+  assert.equal(addBtn.disabled, true);
+  addBtn.click();
+  assert.equal(doc.querySelector('.editor-card'), null);
+
+  modelsGate.resolve({ ok: true, openaiModels: EMPTY_OPENAI_MODELS_STORE });
+  await settle();
+  assert.equal(addBtn.disabled, false);
+
+  // Opening the new-model editor and refreshing with preserveDraft keeps live DOM input connected.
   const editor = openNewUiEditor(doc);
   uiEmitInput(DomEvent, editor.modelInput, 'composing-draft', { isComposing: true });
   uiEmitCompositionEnd(DomEvent, editor.modelInput, 'fresh-model');
   assert.deepEqual(savedStores, []);
 
-  modelsGate.resolve({ ok: true, openaiModels: sampleV2Store });
+  await handle.refresh({ preserveDraft: true });
   await settle();
-  assert.equal(editor.modelInput.value, 'fresh-model');
+  const liveModelInput = findUiEl<HTMLInputElement>(doc, '.editor-card input[name="model-id"]');
+  assert.equal(liveModelInput.isConnected, true);
+  assert.equal(liveModelInput.value, 'fresh-model');
   assert.equal(findUiEl(doc, '#models-count-badge').textContent, '1');
   assert.deepEqual(savedStores, []);
   handle.dispose();
@@ -1501,25 +1519,30 @@ test('concurrent saveSeq prevents stale fallback overwrites and explicit ok:fals
 
   const selectAreas = [...doc.querySelectorAll<HTMLElement>('.model-select-area')];
   selectAreas[1].click();
+  // While the first activation write is in flight (pendingWriteCount > 0), overlapping clicks are blocked.
   selectAreas[2].click();
-  assert.equal(sendGates.length, 2);
+  assert.equal(sendGates.length, 1);
 
-  // Older seq=1 resolves null first -> skipped because latestValidSaveSeq is 2.
+  // First activation resolves null -> writes m-2 via fallback chain.
   sendGates[0].resolve(null);
   await settle();
-  assert.deepEqual(fallbackWrites, []);
+  assert.deepEqual(fallbackWrites, [{ activeId: 'm-2' }]);
 
-  // Newer seq=2 resolves null -> writes m-3 via fallback chain.
+  // Once settled, next click proceeds and falls back cleanly to write m-3.
+  selectAreas[2].click();
+  assert.equal(sendGates.length, 2);
   sendGates[1].resolve(null);
   await settle();
-  assert.deepEqual(fallbackWrites, [{ activeId: 'm-3' }]);
+  assert.deepEqual(fallbackWrites, [{ activeId: 'm-2' }, { activeId: 'm-3' }]);
 
-  // Explicit { ok: false } never falls back and never renders raw error text.
+  // Explicit { ok: false } never falls back, never renders raw error text, and rolls back to committed activeId (m-3).
   selectAreas[0].click();
   assert.equal(sendGates.length, 3);
   sendGates[2].resolve({ ok: false, error: 'RAW_INTERNAL_KEY_LEAK' });
   await settle();
-  assert.equal(fallbackWrites.length, 1);
+  assert.equal(fallbackWrites.length, 2);
+  assert.equal(doc.querySelector('.model-item[data-model-id="m-3"]')?.getAttribute('data-active'), 'true');
+  assert.equal(doc.querySelector('.model-item[data-model-id="m-1"]')?.getAttribute('data-active'), 'false');
   const feedback = findUiEl(doc, '#models-status-feedback');
   assert.equal(feedback.classList.contains('is-error'), true);
   assert.equal(feedback.textContent, '切换启用模型失败，请稍后重试');
@@ -1540,6 +1563,33 @@ test('API key mask toggles and resets on pre-ready close, close button, dialog c
   });
 
   // 1. Pre-ready close resets visibility immediately via [data-xat-secret-input="true"] and writes nothing.
+  const activeDialogCloseListeners = new Set<EventListenerOrEventListenerObject>();
+  const origCreateElement = doc.createElement.bind(doc);
+  doc.createElement = ((tagName: string, options?: ElementCreationOptions) => {
+    const el = origCreateElement(tagName, options);
+    if (tagName.toLowerCase() === 'dialog') {
+      const origAdd = el.addEventListener.bind(el);
+      const origRemove = el.removeEventListener.bind(el);
+      el.addEventListener = ((
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        opts?: boolean | AddEventListenerOptions,
+      ) => {
+        if (type === 'close') activeDialogCloseListeners.add(listener);
+        return origAdd(type, listener, opts);
+      }) as typeof el.addEventListener;
+      el.removeEventListener = ((
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        opts?: boolean | EventListenerOptions,
+      ) => {
+        if (type === 'close') activeDialogCloseListeners.delete(listener);
+        return origRemove(type, listener, opts);
+      }) as typeof el.removeEventListener;
+    }
+    return el;
+  }) as typeof doc.createElement;
+
   const initGate = held<ExtensionResponse>();
   let mountedRoot: ParentNode | null = null;
   const modal = createSettingsModal(createUiOfflineStub(), {
@@ -1555,6 +1605,7 @@ test('API key mask toggles and resets on pre-ready close, close button, dialog c
   });
 
   modal.open();
+  await settle();
   assert.ok(mountedRoot);
   const preEditor = openNewUiEditor(mountedRoot);
   preEditor.apiKeyToggleBtn.click();
@@ -1615,10 +1666,15 @@ test('API key mask toggles and resets on pre-ready close, close button, dialog c
   assert.deepEqual(writes, []);
 
   // 5. dispose() detaches dialog close listener.
+  assert.equal(activeDialogCloseListeners.size, 1);
   modal.dispose();
+  assert.equal(activeDialogCloseListeners.size, 0);
+  escEls.apiKeyInput.setAttribute('type', 'text');
   dialog.removeAttribute('open');
   dialog.dispatchEvent(new DomEvent('close'));
   await settle();
+  assert.equal(escEls.apiKeyInput.getAttribute('type'), 'text');
+  assert.deepEqual(writes, []);
 
   // 6. refresh() without preserveDraft resets API key visibility synchronously at entry.
   const winDoc = parseHTML(popupHtml).document as unknown as Document;
@@ -1853,7 +1909,9 @@ test('modal mode sends requestPermission:true + skipSave:true synchronously, gua
   // Cross-window storage.onChanged while editing does NOT wipe the active editor draft.
   assert.equal(storageListeners.length, 1);
   storageListeners[0]({ [STORAGE_KEYS.OPENAI_MODELS]: { newValue: sampleV2Store } }, 'local');
-  assert.equal(editor.modelInput.value, config.model);
+  const liveModelInput = findUiEl<HTMLInputElement>(root, '.editor-card input[name="model-id"]');
+  assert.equal(liveModelInput.isConnected, true);
+  assert.equal(liveModelInput.value, config.model);
   assert.equal(findUiEl(root, '#models-count-badge').textContent, '1');
 
   // Once editor is closed, storage.onChanged updates list live and clears on undefined.

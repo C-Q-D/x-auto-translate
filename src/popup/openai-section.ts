@@ -107,6 +107,8 @@ const TESTING_MESSAGE = '正在测试连接…';
 const TEST_SUCCESS_UNSAVED_MESSAGE = '连接成功（尚未保存，请点击「保存模型」生效）';
 const TEST_SUCCESS_SAVED_MESSAGE = '连接成功（已校验当前思考/推理设置）';
 const SAVE_FAILURE_MESSAGE = '模型配置保存失败，请稍后重试';
+const STALE_SAVE_MESSAGE = '检测到更新的配置变更，请核对后重试保存';
+const LOAD_FAILURE_MESSAGE = '读取模型列表失败，请重新打开设置面板后重试';
 const ACTIVATE_FAILURE_MESSAGE = '切换启用模型失败，请稍后重试';
 const DELETE_FAILURE_MESSAGE = '删除模型失败，请稍后重试';
 const FALLBACK_TEST_FAILURE_MESSAGE = '连接测试失败，请稍后重试';
@@ -551,18 +553,22 @@ function setFeedbackElement(el: HTMLElement, message: string, tone: FeedbackTone
   el.textContent = message;
 }
 
-function normalizeModelListItems(raw: unknown): OpenAIModelListItem[] {
+interface IndexedModelListItem extends OpenAIModelListItem {
+  readonly lowerId: string;
+}
+
+function normalizeModelListItems(raw: unknown): IndexedModelListItem[] {
   if (!Array.isArray(raw)) {
     return [];
   }
-  const result: OpenAIModelListItem[] = [];
+  const result: IndexedModelListItem[] = [];
   for (const item of raw) {
     if (typeof item !== 'object' || item === null) {
       continue;
     }
     const record = item as Record<string, unknown>;
     if (typeof record.id === 'string' && record.id.trim().length > 0 && !hasAsciiControlChars(record.id)) {
-      result.push({ id: record.id, chat: Boolean(record.chat) });
+      result.push({ id: record.id, lowerId: record.id.toLowerCase(), chat: Boolean(record.chat) });
     }
   }
   return result;
@@ -608,8 +614,10 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
 
   let disposed = false;
   let loaded = false;
+  let loadFailed = false;
   let hasV2ModelsKey = false;
   let store: OpenAIModelsStore = cloneStore(EMPTY_OPENAI_MODELS_STORE);
+  let committedActiveId: string | null = null;
   let editingId: string | null = null;
   let popconfirmId: string | null = null;
 
@@ -626,6 +634,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
   let savingEditor = false;
   let fallbackWriteChain: Promise<void> = Promise.resolve();
   const quickTestSeqById = new Map<string, number>();
+  const inFlightQuickTestIds = new Set<string>();
 
   let activeEditorCleanup: (() => void) | null = null;
 
@@ -653,8 +662,11 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
 
     setElementHidden(emptyState, !loaded || hasModels || showingNewForm);
     setElementHidden(addModelBtn, showingNewForm || (loaded && !hasModels));
-    addModelBtn.disabled = atLimit;
-    if (atLimit) {
+    addModelBtn.disabled = !loaded || atLimit;
+    emptyAddBtn.disabled = !loaded || atLimit;
+    if (!loaded) {
+      addModelBtn.setAttribute('title', loadFailed ? LOAD_FAILURE_MESSAGE : '正在读取模型列表…');
+    } else if (atLimit) {
       addModelBtn.setAttribute('title', `最多支持保存 ${MAX_OPENAI_MODEL_PROFILES} 套模型配置`);
     } else {
       addModelBtn.removeAttribute('title');
@@ -708,12 +720,21 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     }
   };
 
-  const enqueueFallbackWrite = (seq: number, nextStore: OpenAIModelsStore): Promise<'saved' | 'stale'> => {
-    if (seq < latestValidSaveSeq || seq <= latestCommittedSeq || seq < latestFallbackWriteSeq) {
+  const enqueueFallbackWrite = (
+    seq: number,
+    startStorageSeq: number,
+    nextStore: OpenAIModelsStore,
+  ): Promise<'saved' | 'stale'> => {
+    const isStale = (): boolean =>
+      seq < latestValidSaveSeq ||
+      seq <= latestCommittedSeq ||
+      seq < latestFallbackWriteSeq ||
+      storageUpdateSeq !== startStorageSeq;
+    if (isStale()) {
       return Promise.resolve('stale');
     }
     const run = fallbackWriteChain.then(async (): Promise<'saved' | 'stale'> => {
-      if (seq < latestValidSaveSeq || seq <= latestCommittedSeq || seq < latestFallbackWriteSeq) {
+      if (isStale()) {
         return 'stale';
       }
       latestFallbackWriteSeq = seq;
@@ -736,6 +757,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     const payload = cloneStore(validated.store);
     saveSeq += 1;
     const seq = saveSeq;
+    const startStorageSeq = storageUpdateSeq;
     latestValidSaveSeq = seq;
     pendingWriteCount += 1;
 
@@ -753,7 +775,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       try {
         const response = await sendPromise;
         if (response == null) {
-          outcome = await enqueueFallbackWrite(seq, payload);
+          outcome = await enqueueFallbackWrite(seq, startStorageSeq, payload);
         } else if (response.ok) {
           outcome = 'saved';
           if ('openaiModels' in response && isOpenAIModelsStorePayload(response.openaiModels)) {
@@ -774,9 +796,11 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       if (outcome === 'saved') {
         hasV2ModelsKey = true;
         loaded = true;
+        loadFailed = false;
         if (seq > latestCommittedSeq) {
           latestCommittedSeq = seq;
           store = cloneStore(committed);
+          committedActiveId = committed.activeId;
           notifyStore();
         }
         return { status: 'saved', store: cloneStore(committed) };
@@ -814,7 +838,8 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       card.setAttribute('data-profile-id', profile.id);
     }
 
-    let fetchedModels: OpenAIModelListItem[] = [];
+    let fetchedModels: IndexedModelListItem[] = [];
+    let fetchedChatCount = 0;
     let fetchedTruncated = false;
     let showAllModels = false;
     let pickerOpen = false;
@@ -1173,16 +1198,22 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     const renderPickerList = (): void => {
       clearChildren(pickerList);
       const query = pickerSearch.value.trim().toLowerCase();
-      const chatCount = fetchedModels.filter((item) => item.chat).length;
+      const chatCount = fetchedChatCount;
       const hasFilteredOut = fetchedModels.length > chatCount;
 
       pickerPanel.setAttribute('data-show-all', showAllModels ? 'true' : 'false');
       setElementHidden(pickerTruncatedHint, !fetchedTruncated);
 
-      const baseList = showAllModels ? fetchedModels : fetchedModels.filter((item) => item.chat);
-      const visible = query
-        ? baseList.filter((item) => item.id.toLowerCase().includes(query))
-        : baseList;
+      const visible: IndexedModelListItem[] = [];
+      for (const entry of fetchedModels) {
+        if (!showAllModels && !entry.chat) {
+          continue;
+        }
+        if (query && !entry.lowerId.includes(query)) {
+          continue;
+        }
+        visible.push(entry);
+      }
 
       pickerCountText.textContent = showAllModels
         ? `全部模型 ${visible.length} 个`
@@ -1207,6 +1238,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       }
 
       const currentVal = modelInput.value.trim();
+      const fragment = doc.createDocumentFragment();
       for (const entry of visible) {
         const optBtn = doc.createElement('button');
         optBtn.type = 'button';
@@ -1216,6 +1248,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
         optBtn.setAttribute('aria-selected', entry.id === currentVal ? 'true' : 'false');
 
         const idSpan = doc.createElement('span');
+        idSpan.className = 'picker-option-id';
         idSpan.textContent = entry.id;
         optBtn.append(idSpan);
 
@@ -1226,14 +1259,9 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           optBtn.append(tag);
         }
 
-        optBtn.addEventListener('click', () => {
-          modelInput.value = entry.id;
-          setFieldInvalid(modelInput, false);
-          closePicker();
-          setFeedbackElement(feedback, `已选择模型 ${entry.id}，点击「保存模型」生效`, 'success');
-        });
-        pickerList.append(optBtn);
+        fragment.append(optBtn);
       }
+      pickerList.append(fragment);
     };
 
     const applyErrorHighlights = (error: OpenAIError): void => {
@@ -1309,6 +1337,54 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       showAllModels = !showAllModels;
       renderPickerList();
     });
+    listen(pickerList, 'click', (event) => {
+      if (disposed || testingEditor || savingEditor) {
+        return;
+      }
+      const optBtn = (event.target as Element | null)?.closest?.('.picker-option') as HTMLButtonElement | null;
+      if (!optBtn) {
+        return;
+      }
+      const selectedId = optBtn.getAttribute('data-model-option');
+      if (!selectedId) {
+        return;
+      }
+      modelInput.value = selectedId;
+      setFieldInvalid(modelInput, false);
+      closePicker();
+      setFeedbackElement(feedback, `已选择模型 ${selectedId}，点击「保存模型」生效`, 'success');
+    });
+    listen(pickerList, 'keydown', (event) => {
+      if (disposed || testingEditor || savingEditor) {
+        return;
+      }
+      const keyEvent = event as KeyboardEvent;
+      const currentOpt = (event.target as Element | null)?.closest?.('[role="option"]') as HTMLButtonElement | null;
+      if (!currentOpt) {
+        return;
+      }
+      const options = Array.from(pickerList.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+      const idx = options.indexOf(currentOpt);
+      if (idx === -1 || options.length === 0) {
+        return;
+      }
+      let nextIdx = idx;
+      if (keyEvent.key === 'ArrowDown') {
+        nextIdx = (idx + 1) % options.length;
+      } else if (keyEvent.key === 'ArrowUp') {
+        nextIdx = (idx - 1 + options.length) % options.length;
+      } else if (keyEvent.key === 'Home') {
+        nextIdx = 0;
+      } else if (keyEvent.key === 'End') {
+        nextIdx = options.length - 1;
+      } else {
+        return;
+      }
+      keyEvent.preventDefault();
+      if (typeof options[nextIdx].focus === 'function') {
+        options[nextIdx].focus();
+      }
+    });
 
     const finishListModels = async (
       currentListSeq: number,
@@ -1336,8 +1412,14 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
         Array.isArray(response.openaiModelList?.models)
       ) {
         fetchedModels = normalizeModelListItems(response.openaiModelList.models);
+        fetchedChatCount = 0;
+        for (const item of fetchedModels) {
+          if (item.chat) {
+            fetchedChatCount += 1;
+          }
+        }
         fetchedTruncated = response.openaiModelList.truncated === true;
-        const chatCount = fetchedModels.filter((item) => item.chat).length;
+        const chatCount = fetchedChatCount;
         showAllModels = fetchedModels.length > 0 && chatCount === 0;
         pickerSearch.value = '';
         pickerOpen = true;
@@ -1369,7 +1451,13 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           ? response.openaiError
           : null;
       if (openaiError) {
-        applyErrorHighlights(openaiError);
+        if (
+          openaiError.code === 'OPENAI_NOT_CONFIGURED' ||
+          openaiError.code === 'OPENAI_INVALID_BASE_URL' ||
+          openaiError.code === 'OPENAI_INVALID_API_KEY'
+        ) {
+          applyErrorHighlights(openaiError);
+        }
         setFeedbackElement(feedback, openaiError.message, 'error');
       } else {
         setFeedbackElement(feedback, FALLBACK_LIST_FAILURE_MESSAGE, 'error');
@@ -1555,6 +1643,8 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       setFieldInvalid(keyInput, false, secretWrap);
       setFieldInvalid(modelInput, false);
 
+      invalidatePendingModelFetch();
+      closePicker();
       editorTestSeq += 1;
       const currentTestSeq = editorTestSeq;
       testingEditor = true;
@@ -1630,7 +1720,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     });
 
     listen(saveBtn, 'click', () => {
-      if (disposed || testingEditor || savingEditor) {
+      if (disposed || !loaded || testingEditor || savingEditor || pendingWriteCount > 0) {
         return;
       }
       if (hasAsciiControlChars(nameInput.value)) {
@@ -1687,6 +1777,8 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           ? store.activeId
           : nextProfiles[0]?.id ?? null;
 
+      invalidatePendingModelFetch();
+      closePicker();
       savingEditor = true;
       setEditorControlsDisabled(true);
       cancelBtn.disabled = true;
@@ -1710,11 +1802,13 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           emitToast(isNew ? `已添加模型「${nextProfile.name}」` : `已更新模型「${nextProfile.name}」`);
           return;
         }
-        if (result.status === 'failed') {
-          setEditorControlsDisabled(false);
-          cancelBtn.disabled = false;
-          setFeedbackElement(feedback, result.message, 'error');
-        }
+        setEditorControlsDisabled(false);
+        cancelBtn.disabled = false;
+        setFeedbackElement(
+          feedback,
+          result.status === 'failed' ? result.message : STALE_SAVE_MESSAGE,
+          'error',
+        );
       });
     });
 
@@ -1727,8 +1821,30 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     return card;
   };
 
+  const applyQuickTestButtonState = (button: HTMLButtonElement, busy: boolean): void => {
+    button.disabled = busy;
+    button.setAttribute('aria-busy', busy ? 'true' : 'false');
+    const textEl = button.querySelector<HTMLElement>('.btn-text');
+    if (textEl) {
+      textEl.textContent = busy ? '测试中…' : '测试';
+    }
+  };
+
+  const syncQuickTestButtonById = (id: string, busy: boolean): void => {
+    const cards = modelsList.querySelectorAll<HTMLElement>('.model-item');
+    for (const card of Array.from(cards)) {
+      if (card.getAttribute('data-model-id') !== id) {
+        continue;
+      }
+      const btn = card.querySelector<HTMLButtonElement>('button[data-action="quick-test"]');
+      if (btn) {
+        applyQuickTestButtonState(btn, busy);
+      }
+    }
+  };
+
   const runQuickTest = (item: OpenAIModelProfile, button: HTMLButtonElement): void => {
-    if (disposed || button.disabled) {
+    if (disposed || button.disabled || inFlightQuickTestIds.has(item.id)) {
       return;
     }
     const validated = validateOpenAIConfigForTest({
@@ -1753,8 +1869,8 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
 
     const nextSeq = (quickTestSeqById.get(item.id) ?? 0) + 1;
     quickTestSeqById.set(item.id, nextSeq);
-    button.disabled = true;
-    button.setAttribute('aria-busy', 'true');
+    inFlightQuickTestIds.add(item.id);
+    applyQuickTestButtonState(button, true);
     setFeedbackElement(statusFeedback, `正在测试「${item.name}」连接…`, 'neutral');
     emitToast(`正在测试「${item.name}」连接…`);
 
@@ -1770,8 +1886,9 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       if (disposed || quickTestSeqById.get(item.id) !== nextSeq) {
         return;
       }
-      button.disabled = false;
-      button.setAttribute('aria-busy', 'false');
+      inFlightQuickTestIds.delete(item.id);
+      applyQuickTestButtonState(button, false);
+      syncQuickTestButtonById(item.id, false);
 
       if (
         response !== null &&
@@ -1813,8 +1930,9 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           return;
         }
         if (!granted) {
-          button.disabled = false;
-          button.setAttribute('aria-busy', 'false');
+          inFlightQuickTestIds.delete(item.id);
+          applyQuickTestButtonState(button, false);
+          syncQuickTestButtonById(item.id, false);
           const deniedMsg = formatOpenAIErrorMessage('OPENAI_PERMISSION_DENIED');
           setFeedbackElement(statusFeedback, deniedMsg, 'error');
           emitToast(deniedMsg, true);
@@ -1882,10 +2000,9 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       selectArea.setAttribute('aria-pressed', isActive ? 'true' : 'false');
 
       const activateProfile = (): void => {
-        if (disposed || store.activeId === item.id) {
+        if (disposed || !loaded || savingEditor || pendingWriteCount > 0 || store.activeId === item.id) {
           return;
         }
-        const previousActiveId = store.activeId;
         const nextStore: OpenAIModelsStore = {
           version: 2,
           activeId: item.id,
@@ -1905,10 +2022,15 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
             emitToast(`已切换启用模型为「${item.name}」`);
             return;
           }
+          if (result.status === 'stale' && targetSeq === saveSeq) {
+            syncActiveRowDom();
+            notifyStore();
+            return;
+          }
           if (result.status === 'failed' && targetSeq === saveSeq) {
             store = {
               ...store,
-              activeId: previousActiveId,
+              activeId: committedActiveId,
             };
             syncActiveRowDom();
             notifyStore();
@@ -1973,14 +2095,16 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       const actions = doc.createElement('div');
       actions.className = 'model-actions';
 
+      const quickTestBusy = inFlightQuickTestIds.has(item.id);
       const quickTestBtn = doc.createElement('button');
       quickTestBtn.type = 'button';
       quickTestBtn.className = 'btn btn-ghost btn-sm';
       quickTestBtn.setAttribute('data-action', 'quick-test');
-      quickTestBtn.setAttribute('aria-busy', 'false');
+      quickTestBtn.disabled = quickTestBusy;
+      quickTestBtn.setAttribute('aria-busy', quickTestBusy ? 'true' : 'false');
       const quickTestText = doc.createElement('span');
       quickTestText.className = 'btn-text';
-      quickTestText.textContent = '测试';
+      quickTestText.textContent = quickTestBusy ? '测试中…' : '测试';
       const quickTestSpinner = doc.createElement('span');
       quickTestSpinner.className = 'btn-spinner';
       quickTestSpinner.setAttribute('aria-hidden', 'true');
@@ -1996,7 +2120,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       editBtn.setAttribute('title', isEditing ? '收起编辑' : '编辑');
       editBtn.append(createStrokeSvg(doc, ['M11.4 2.6l2 2-7.8 7.8-2.6.6.6-2.6 7.8-7.8z'], 14, '1.5'));
       editBtn.addEventListener('click', () => {
-        if (disposed || savingEditor) {
+        if (disposed || !loaded || savingEditor || pendingWriteCount > 0) {
           return;
         }
         popconfirmId = null;
@@ -2027,7 +2151,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       );
       delBtn.addEventListener('click', (event) => {
         event.stopPropagation();
-        if (disposed) {
+        if (disposed || !loaded || savingEditor || pendingWriteCount > 0) {
           return;
         }
         popconfirmId = popconfirmId === item.id ? null : item.id;
@@ -2066,7 +2190,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       popOk.textContent = '删除';
       popOk.addEventListener('click', (event) => {
         event.stopPropagation();
-        if (disposed || popOk.disabled) {
+        if (disposed || !loaded || savingEditor || pendingWriteCount > 0 || popOk.disabled) {
           return;
         }
         const remaining = store.profiles
@@ -2111,12 +2235,11 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
           }
           popOk.disabled = false;
           popCancel.disabled = false;
-          if (result.status === 'failed') {
-            popconfirmId = null;
-            syncPopconfirmDom();
-            setFeedbackElement(statusFeedback, result.message, 'error');
-            emitToast(result.message, true);
-          }
+          popconfirmId = null;
+          syncPopconfirmDom();
+          const errMessage = result.status === 'failed' ? result.message : STALE_SAVE_MESSAGE;
+          setFeedbackElement(statusFeedback, errMessage, 'error');
+          emitToast(errMessage, true);
         });
       });
 
@@ -2152,7 +2275,7 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
   }
 
   const openNewModelEditor = (): void => {
-    if (disposed || savingEditor) {
+    if (disposed || !loaded || savingEditor || pendingWriteCount > 0) {
       return;
     }
     if (store.profiles.length >= MAX_OPENAI_MODEL_PROFILES) {
@@ -2178,6 +2301,19 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     if (!target?.closest?.('.model-actions')) {
       closePopconfirm();
     }
+  };
+
+  const handleRootKeyDown: EventListener = (event) => {
+    if (disposed || popconfirmId === null) {
+      return;
+    }
+    const keyEvent = event as KeyboardEvent;
+    if (keyEvent.key !== 'Escape') {
+      return;
+    }
+    keyEvent.preventDefault();
+    keyEvent.stopPropagation();
+    closePopconfirm();
   };
 
   const load = async (options?: { preserveDraft?: boolean }): Promise<void> => {
@@ -2229,14 +2365,28 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       currentLoadSeq !== loadSeq ||
       saveSeq !== startSaveSeq ||
       storageUpdateSeq !== startStorageSeq ||
-      pendingWriteCount > 0 ||
-      nextStore === null
+      pendingWriteCount > 0
     ) {
       return;
     }
 
+    if (nextStore === null) {
+      if (!loaded) {
+        loadFailed = true;
+        updateAddButtonState();
+        setFeedbackElement(statusFeedback, LOAD_FAILURE_MESSAGE, 'error');
+      }
+      return;
+    }
+
+    const wasLoadFailed = loadFailed;
     store = cloneStore(nextStore);
+    committedActiveId = nextStore.activeId;
     loaded = true;
+    loadFailed = false;
+    if (wasLoadFailed && statusFeedback.textContent === LOAD_FAILURE_MESSAGE) {
+      setFeedbackElement(statusFeedback, '', 'neutral');
+    }
     if (receivedV2Payload) {
       hasV2ModelsKey = true;
     }
@@ -2283,7 +2433,12 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
 
     storageUpdateSeq += 1;
     store = cloneStore(nextStore);
+    committedActiveId = nextStore.activeId;
     loaded = true;
+    if (loadFailed && statusFeedback.textContent === LOAD_FAILURE_MESSAGE) {
+      setFeedbackElement(statusFeedback, '', 'neutral');
+    }
+    loadFailed = false;
     notifyStore();
 
     // Never destroy or overwrite an active editor draft during cross-window updates.
@@ -2295,10 +2450,12 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
     renderModels();
   };
 
+  updateAddButtonState();
   addModelBtn.addEventListener('click', openNewModelEditor);
   emptyAddBtn.addEventListener('click', openNewModelEditor);
   if (typeof rootEventTarget.addEventListener === 'function') {
     rootEventTarget.addEventListener('click', handleRootClick);
+    rootEventTarget.addEventListener('keydown', handleRootKeyDown);
   }
 
   return {
@@ -2314,11 +2471,13 @@ export function bindOpenAISection(root: ParentNode, deps: OpenAISectionDeps): Op
       listSeq += 1;
       editorTestSeq += 1;
       quickTestSeqById.clear();
+      inFlightQuickTestIds.clear();
       teardownEditorListeners();
       addModelBtn.removeEventListener('click', openNewModelEditor);
       emptyAddBtn.removeEventListener('click', openNewModelEditor);
       if (typeof rootEventTarget.removeEventListener === 'function') {
         rootEventTarget.removeEventListener('click', handleRootClick);
+        rootEventTarget.removeEventListener('keydown', handleRootKeyDown);
       }
     },
   };

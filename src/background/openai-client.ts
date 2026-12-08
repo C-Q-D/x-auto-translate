@@ -370,7 +370,7 @@ export async function listOpenAIModels(
 
     const body = await readBoundedResponseText(response, OPENAI_MAX_SUCCESS_BODY_BYTES, controller.signal);
     const parsed = body.ok ? parseJsonObject(body.text) : null;
-    if (parsed === null || 'error' in parsed || !Array.isArray(parsed.data)) {
+    if (parsed === null || (parsed.error != null && parsed.error !== false) || !Array.isArray(parsed.data)) {
       return fail('OPENAI_INVALID_RESPONSE', responseStatus);
     }
 

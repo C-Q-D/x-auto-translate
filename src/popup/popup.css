@@ -2218,6 +2218,14 @@ select.lumno-select option:checked {
   background: var(--menu-hover);
 }
 
+.picker-option-id,
+.picker-option > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .picker-option[aria-selected="true"] {
   background: var(--selected-bg);
   color: var(--selected-text);
