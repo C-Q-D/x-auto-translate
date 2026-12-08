@@ -1,21 +1,14 @@
 <div align="center">
-  <img src="icons/icon-128.png" width="84" height="84" alt="X Auto Translate" />
+  <img src="icons/icon-128.png" width="76" height="76" alt="X Auto Translate" />
   <h1>X Auto Translate</h1>
-  <p><b>像刷中文社区一样刷 X（Twitter）——零配置免费无感翻译，按需手动大模型精读</b></p>
-
-  <p>
-    <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-3462ad?style=flat-square&logo=googlechrome&logoColor=white" alt="Chrome MV3" />
-    <img src="https://img.shields.io/badge/TypeScript-5.8-3178c6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
-    <img src="https://img.shields.io/badge/Tests-515%20passing-16a34a?style=flat-square" alt="515 Tests Passing" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0f172a?style=flat-square" alt="MIT License" /></a>
-  </p>
+  <p>X（Twitter）网页端无感中文阅读助手——刷推默认免费自动翻译，按需手动调用大模型精读</p>
 
   <p>
     <a href="#效果预览">效果预览</a> ·
-    <a href="#核心特性">核心特性</a> ·
-    <a href="#快速安装">快速安装</a> ·
+    <a href="#功能">功能</a> ·
+    <a href="#安装">安装</a> ·
     <a href="#配置大模型可选">大模型配置</a> ·
-    <a href="#权限与隐私">权限与隐私</a>
+    <a href="#隐私与权限">隐私与权限</a>
   </p>
 </div>
 
@@ -52,16 +45,14 @@
   </tr>
 </table>
 
-## 核心特性
+## 功能
 
-| 特性 | 说明 |
-| :--- | :--- |
-| 🆓 **零配置免费开箱** | 安装即用，默认优先走 **X 原生翻译**；无入口、限流或出错时无缝降级至 **Chrome 内置离线翻译（`Translator` API）**。 |
-| 🛡️ **刷推零偷跑费用** | 自动翻译**绝不**调用大模型（即使免费层全失败也不自动升级）；OpenAI 兼容模型仅响应你的手动点击。 |
-| 🔗 **链接与排版保护** | 外链网址、短链、`@提及`、`#话题`、Twemoji 表情与段落换行严格保护，单条随时一键 **「看原文 / 看译文」**。 |
-| ⚡ **分批防限流 & 24h 缓存** | 默认每批最多翻译 20 条，滚至批次末尾自动续翻；译文存本机 24 小时回看秒出，原帖编辑自动失效。 |
-| 📄 **折叠帖 & 长文全覆盖** | 可原地展开的折叠帖自动展开翻全文（跳离型入口禁点防跳转）；**X Article 长文**不自动打扰，提供「免费翻译 / 大模型翻译」双手动入口。 |
-| 🧠 **V2 多模型与推理控制** | 最多保存 20 套 OpenAI 兼容模型，支持 `GET /models` 拉取与非文本过滤、纯中文 6 档「思考 / 推理控制」及「测试连接」。 |
+- **零配置免费开箱**：安装即用，默认优先走 **X 原生翻译**；无入口、限流或出错时无缝降级至 **Chrome 内置离线翻译（`Translator` API）**。
+- **刷推绝不偷调大模型**：自动翻译只走免费层（即使免费层全失败也不会自动升级）；OpenAI 兼容模型仅在你手动点击「大模型重翻 / 大模型翻译」时触发。
+- **原帖链接与排版保护**：外链网址、短链、`@提及`、`#话题`、Twemoji 表情与段落换行完整保留，每条均支持一键 **「看原文 / 看译文」**。
+- **分批防限流与 24h 本机缓存**：默认每批最多翻译 20 条，滚至批次末尾自动续翻；译文存本机 24 小时回看秒出，原帖编辑自动失效。
+- **折叠帖与 X Article 长文**：可原地展开的折叠帖自动展开翻全文（跳离型入口禁点防跳转）；X Article 长文不自动打扰，提供「免费翻译 / 大模型翻译」双手动入口。
+- **双标签设置面板与多模型管理**：支持 `自动 / 浅色 / 柔和深色` 三态主题、最多 20 套 OpenAI 兼容模型配置、`GET /models` 拉取过滤、纯中文 6 档「思考 / 推理控制」及「测试连接」。
 
 ## 翻译流程一览
 
@@ -79,7 +70,7 @@ flowchart LR
   L --> F
 ```
 
-## 快速安装
+## 安装
 
 > **环境要求**：桌面端 Chrome（离线翻译兜底需浏览器支持内置 `Translator` API）、Node.js（推荐 Node 24+）与 `npm`。
 
@@ -103,7 +94,7 @@ npm run build
 2. 填入任意 OpenAI 兼容接口（内置 DeepSeek / OpenAI 官方地址快捷填入）与 API Key，点击 **「获取模型」** 自动拉取并筛选对话模型（也支持手动输入）；
 3. 按需选择 **「思考 / 推理控制」** 档位（如对长文选择「关闭思考」提速），点击 **「测试连接」** 通过后保存并启用。
 
-## 权限与隐私
+## 隐私与权限
 
 | 权限 | 用途说明 |
 | :--- | :--- |
@@ -127,7 +118,7 @@ npm run build
 ```bash
 npm run typecheck   # TypeScript 静态类型检查
 npm run build       # 使用 esbuild 打包扩展至 dist/
-npm test            # 运行全部 515 项单元测试（node --test tests/*.test.ts）
+npm test            # 运行全部单元测试（node --test tests/*.test.ts）
 ```
 
 <details>
