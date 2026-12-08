@@ -36,7 +36,7 @@ test('manifest.json enforces MV3 minimal permissions and valid popup/build targe
     host_permissions: string[];
     optional_host_permissions: string[];
     icons?: Record<string, string>;
-    action?: { default_popup?: string; default_title?: string };
+    action?: { default_popup?: string; default_title?: string; default_icon?: Record<string, string> };
   };
 
   assert.equal(manifest.manifest_version, 3);
@@ -51,7 +51,17 @@ test('manifest.json enforces MV3 minimal permissions and valid popup/build targe
     'http://localhost/*',
     'http://127.0.0.1/*',
   ]);
-  assert.equal(manifest.icons, undefined);
+  const expectedIcons = {
+    '16': 'icons/icon-16.png',
+    '32': 'icons/icon-32.png',
+    '48': 'icons/icon-48.png',
+    '128': 'icons/icon-128.png',
+  };
+  assert.deepEqual(manifest.icons, expectedIcons);
+  assert.deepEqual(manifest.action?.default_icon, expectedIcons);
+  for (const iconPath of Object.values(expectedIcons)) {
+    assert.equal(existsSync(resolve(rootDir, iconPath)), true);
+  }
   assert.equal(manifest.action?.default_popup, undefined);
   assert.equal(manifest.action?.default_title, 'X Auto Translate');
 
@@ -62,6 +72,9 @@ test('manifest.json enforces MV3 minimal permissions and valid popup/build targe
     assert.equal(existsSync(resolve(rootDir, 'dist/popup/index.js')), true);
     assert.equal(existsSync(resolve(rootDir, 'dist/background/index.js')), true);
     assert.equal(existsSync(resolve(rootDir, 'dist/content/index.js')), true);
+    for (const iconPath of Object.values(expectedIcons)) {
+      assert.equal(existsSync(resolve(rootDir, 'dist', iconPath)), true);
+    }
   }
 });
 
