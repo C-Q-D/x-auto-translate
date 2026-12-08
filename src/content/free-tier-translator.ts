@@ -9,6 +9,7 @@ export type FreeTierTranslateRequest = OfflineTranslateRequest;
 
 export interface FreeTierTranslator {
   translate(request: FreeTierTranslateRequest, signal: AbortSignal): Promise<Result<FreeTierTranslation>>;
+  translateOfflineOnly?(request: FreeTierTranslateRequest, signal: AbortSignal): Promise<Result<FreeTierTranslation>>;
   prewarmOffline(sourceLanguage: string): void;
   resolveOfflineSourceLanguageSync(textEl: HTMLElement, lang: string | null): string | null;
   offlinePacks: OfflinePackController;
@@ -45,6 +46,14 @@ export function createFreeTierTranslator(deps: FreeTierTranslatorDeps = {}): Fre
           ...(httpStatus !== undefined ? { httpStatus } : {}),
         },
       };
+    },
+    async translateOfflineOnly(request, signal) {
+      if (signal.aborted) return errResult('CANCELLED', 'Translation cancelled');
+      if (request.isSourceCurrent?.() === false) return errResult('CANCELLED', 'Translation source changed');
+      const offline = await offlineAdapter.translate(request, signal);
+      if (signal.aborted) return errResult('CANCELLED', 'Translation cancelled');
+      if (request.isSourceCurrent?.() === false) return errResult('CANCELLED', 'Translation source changed');
+      return offline.ok ? okResult({ provider: 'chrome-offline', translated: offline.data }) : offline;
     },
     prewarmOffline: (lang) => offlineAdapter.prewarm(lang),
     resolveOfflineSourceLanguageSync: (textEl, lang) => offlineAdapter.resolveSourceLanguageSync(textEl, lang),

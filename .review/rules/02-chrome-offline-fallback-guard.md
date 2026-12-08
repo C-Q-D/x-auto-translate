@@ -10,7 +10,7 @@ trigger_paths: ["src/shared/errors.ts", "src/shared/cache.ts", "src/shared/offli
 核查免费层 `X 原生 → Chrome 离线` 双源降级边界、源语言错标清洗、DOM 锚点隔离与换行/短链保真、`self.Translator` 手势下载与销毁生命周期、页内居中设置卡片/离线语言包预下载及非 X 页独立小窗兜底、免费层缓存 `provider` 写入与截断帖失效，以及双失败零大模型调用硬底线。
 
 ## 检查步骤
-1. **降级边界与零大模型红线**：检查 `src/content/free-tier-translator.ts` 与 `src/content/index.ts`，确认仅在 X 原生返回非 `CANCELLED` 失败（如无入口、429 限流、网络/超时、响应异常）且 `signal.aborted === false` 时降级 Chrome 离线；`CANCELLED` 或已中止信号绝不触发离线翻译。免费层及双失败路径严禁自动调用 OpenAI 兼容模型或任何第三方外部接口，双失败后必须保留原正文不变并挂载失败提示与「重试」按钮。
+1. **降级边界与零大模型红线**：检查 `src/content/free-tier-translator.ts` 与 `src/content/index.ts`，确认针对普通推文/评论的 `translate()` 路径，仅在 X 原生返回非 `CANCELLED` 失败（如无入口、429 限流、网络/超时、响应异常）且 `signal.aborted === false` 时降级 Chrome 离线；`CANCELLED` 或已中止信号绝不触发离线翻译。免费层及双失败路径严禁自动调用 OpenAI 兼容模型或任何第三方外部接口，双失败后必须保留原正文不变并挂载失败提示与「重试」按钮。
 2. **源语言识别与错标兜底**：检查 `src/content/extractor.ts` 与 `src/content/chrome-offline-adapter.ts`，确认 `FeedCandidate` 透传 `lang: string | null`；源语言解析基于去除 `<a href>` 锚点后的可分析正文，正确规范化/映射 BCP-47（如 `in→id`、`iw→he`），过滤 `zh`/`zh-*` 及 X 占位码（`und`/`zxx`/`qme`/`qht`/`qam`/`art`/`qst` 等）；使用强脚本占比（假名→`ja`、谚文→`ko`）覆盖明显错标的 `lang`，同时不因长外语文本夹带个别外来词误判整帖；`lang` 缺失或被过滤时按“可用 `LanguageDetector` → 轻量脚本启发式”兜底，不假设 `LanguageDetector` 必然可用。
 3. **DOM 锚点隔离、换行保真与码点索引**：检查 `src/content/format-guard.ts` 与 `src/content/chrome-offline-adapter.ts`，确认：
    - 直接遍历 `textEl` DOM，将有效 `<a href>` 隔离为不可翻译边界，绝不把 URL/`@提及`/`#话题` 文本送进 `Translator.translate()`；忽略 `<a>` 内 `aria-hidden="true"` 隐藏片段，不放行未通过 `sanitizeHref` 的危险协议；
@@ -34,6 +34,7 @@ trigger_paths: ["src/shared/errors.ts", "src/shared/cache.ts", "src/shared/offli
 - 在未纳入 Wave 3 大模型重翻的改动中，`CHROME_OFFLINE_*` 错误态仅展示失败提示与「重试」按钮，不要求提前出现「大模型重翻」入口。
 - `src/shared/cache.ts` 若已满足 `chrome-offline` 枚举与截断失效规则而无需修改逻辑，不按“遗漏修改 `cache.ts`”报错。
 - 含非日语/韩语源语言的纯汉字片段按原样跳过送译属防误译保护，不按“漏翻”报错；日语/韩语源语言中的汉字片段仍须送译。
+- X Article 长文通过 FreeTierTranslator.translateOfflineOnly 跳过 X 原生直连共享 offlineAdapter 属 T4-2 实测硬结论（X 原生不支持长文全文），连同 article:<id> 缓存由 06-x-article-translation-guard.md 独立核查，不按“未先尝试 X 原生”报错。
 
 ## 严重级别
 - `high`：`CANCELLED` 仍触发离线降级；免费层或双失败自动调用大模型/第三方接口；将 `<a href>` 送进 `Translator.translate()` 导致 `t.co` 短链被改小写死链或丢失；使用 UTF-16 `.length` 导致含 Emoji 推文 `entities.indices` 错位；放行未校验危险 `href`；「重试」未在同步点击手势内预热导致 `NotAllowedError` 死循环；`stop()` 未销毁已有或延迟 resolve 的 `Translator` 实例造成内存泄漏；`stop()` 误卸载设置卡片或注销 `TOGGLE_SETTINGS_PANEL` 监听导致无法再打开面板；关闭页内卡片误中止在途语言包下载；独立小窗 `pagehide` 未释放本地离线实例池造成泄漏；免费层缓存仍写死 `'x-native'` 导致截断离线帖进详情页不失效；`console.warn` 泄漏敏感信息。

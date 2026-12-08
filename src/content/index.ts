@@ -1,4 +1,5 @@
 import {
+  ARTICLE_CACHE_ID_PREFIX,
   CACHE_KEY_PREFIX,
   CACHE_SCHEMA_VERSION,
   CACHE_TTL_MS,
@@ -17,6 +18,7 @@ import type { FreeTierTranslation, OpenAIError, Result, StructuredError, Transla
 import type { ContentCommandMessage, ContentCommandResponse, ExtensionMessage, ExtensionResponse } from '../shared/messages.ts';
 import type { OfflinePackController, OfflinePackSnapshot } from '../shared/offline-languages.ts';
 import { DEFAULT_BATCH_SIZE, STORAGE_KEYS, getDefaultCacheStorageArea, parseBatchSize, readBatchSize, readEnabled } from '../shared/storage.ts';
+import { createArticleController } from './article-controller.ts';
 import { BatchScheduler } from './batch-scheduler.ts';
 import type { StandbyItem, StandbyTarget } from './batch-scheduler.ts';
 import {
@@ -268,6 +270,12 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   let standbyRefreshPending = false;
   let settingsModal: SettingsModalController | undefined;
   let hasRuntimeMessageListener = false;
+  let pageHideBound = false;
+  const articleController = createArticleController({
+    doc, freeTierTranslator, sendMessage, createRequestId, persistentCache, warn: warnFn,
+    isActive: () => { routeObserver?.checkNow(); return isEnabled && !isSkippedPage(); },
+    onPendingLlmChange: syncPageHideListener,
+  });
 
   function readScrollY(): number | undefined {
     const scrollY = deps.win ? deps.win.scrollY : typeof window === 'undefined' ? undefined : window.scrollY;
@@ -684,10 +692,16 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     }
   }
 
+  function syncPageHideListener(): void {
+    const shouldBind = pendingLlmTargets.size > 0 || articleController.hasPendingLlm();
+    if (shouldBind === pageHideBound) return;
+    pageHideBound = shouldBind;
+    if (shouldBind) routeWin?.addEventListener('pagehide', onPageHide);
+    else routeWin?.removeEventListener('pagehide', onPageHide);
+  }
+
   function removePendingLlm(tweetId: string): void {
-    if (pendingLlmTargets.delete(tweetId) && pendingLlmTargets.size === 0) {
-      routeWin?.removeEventListener('pagehide', onPageHide);
-    }
+    if (pendingLlmTargets.delete(tweetId)) syncPageHideListener();
   }
 
   function cancelPendingLlmRequests(): void {
@@ -705,13 +719,14 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         }
       }
       pendingLlmTargets.clear();
-      routeWin?.removeEventListener('pagehide', onPageHide);
+      syncPageHideListener();
     }
     clearAllLlmLoadingStates(doc);
   }
 
   function onPageHide(): void {
     cancelPendingLlmRequests();
+    articleController.cancelPending('pagehide');
   }
 
   function showLlmLoading(textEl: HTMLElement, pending: PendingLlmRequest): void {
@@ -761,7 +776,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       targets: new Set([textEl]), generation: queue.currentGeneration, cancelled: false,
     };
     pendingLlmTargets.set(tweetId, pending);
-    if (pendingLlmTargets.size === 1) routeWin?.addEventListener('pagehide', onPageHide);
+    syncPageHideListener();
     showLlmLoading(textEl, pending);
     void finishLlmRequest(pending);
   }
@@ -1548,6 +1563,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         (err) => warnCacheFailure(newLookups[0].tweetId, 'get', err, newLookups.length));
     }
     checkBatchUnlock();
+    articleController.sync(currentRouteKey);
   }
 
   function scheduleScan(): void {
@@ -1644,6 +1660,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     resetBatches();
     const willSkip = isSkippedPage(nextRouteKey);
     detachIntersectionObserver(wasSkipped && !willSkip);
+    articleController.handleRouteChange(nextRouteKey, prevRouteKey);
     if (willSkip) {
       return;
     }
@@ -1680,7 +1697,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     });
 
     if (doc.body) {
-      mutationObserver.observe(doc.body, { childList: true, subtree: true });
+      mutationObserver.observe(doc.body, { childList: true, subtree: true, characterData: true });
     }
 
     attachIntersectionObserver();
@@ -1699,6 +1716,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     cancelPendingTranslations();
     failedExpandTweetIds.clear();
     attemptedExpandArticles = new WeakMap<Element, string>();
+    articleController.stop();
     freeTierTranslator.stop();
     resetBatches();
     mountedCacheMeta = new WeakMap<HTMLElement, TranslationCacheEntry>();
@@ -1770,8 +1788,10 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       }
       for (const [key, change] of Object.entries(changes)) {
         if (!isCacheKey(key)) continue;
+        const cacheId = key.slice(CACHE_KEY_PREFIX.length);
+        if (cacheId.startsWith(ARTICLE_CACHE_ID_PREFIX)) continue;
         const entry = change?.newValue;
-        if (isValidCacheEntry(entry, key.slice(CACHE_KEY_PREFIX.length)) &&
+        if (isValidCacheEntry(entry, cacheId) &&
             entry.tier === 'llm' && !isEntryExpired(entry, nowFn(), cacheTtlMs)) {
           setMemoryCache(entry);
         }

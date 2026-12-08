@@ -4,6 +4,7 @@ import type { CacheStorageAreaLike } from './storage.ts';
 
 export const CACHE_SCHEMA_VERSION = 1 as const;
 export const CACHE_KEY_PREFIX = 'xat_cache:';
+export const ARTICLE_CACHE_ID_PREFIX = 'article:';
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_CACHE_ENTRIES = 1000;
 export const DEFAULT_CACHE_OPERATION_TIMEOUT_MS = 5_000;
@@ -37,6 +38,18 @@ export interface TranslationCacheEntry extends SourceFingerprint {
   updatedAt: number;
 }
 
+export type ArticleTranslationProvider = 'chrome-offline' | 'openai';
+
+export interface ArticleCacheEntry extends SourceFingerprint {
+  schemaVersion: 1;
+  tweetId: string;
+  tier: CacheTier;
+  provider: ArticleTranslationProvider;
+  blocks: ReadonlyArray<TranslatedPost | null>;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface PersistentCacheOptions {
   area?: CacheStorageAreaLike | null;
   ttlMs?: number;
@@ -59,8 +72,22 @@ export interface TranslationCacheStore {
   set(
     entry: Omit<TranslationCacheEntry, 'schemaVersion' | 'createdAt' | 'updatedAt'>,
   ): Promise<'written' | 'skipped_llm_priority' | 'skipped_full_priority'>;
+  getArticle?(articleCacheId: string, source: SourceFingerprint): Promise<ArticleCacheEntry | null>;
+  setArticle?(
+    entry: Omit<ArticleCacheEntry, 'schemaVersion' | 'createdAt' | 'updatedAt'>,
+  ): Promise<'written' | 'skipped_llm_priority'>;
   delete(tweetId: string): Promise<void>;
   cleanupExpiredAndEvict(): Promise<CacheCleanupResult>;
+}
+
+export function isArticleCacheId(id: string): boolean {
+  return id.startsWith(ARTICLE_CACHE_ID_PREFIX) && id.slice(ARTICLE_CACHE_ID_PREFIX.length).trim().length > 0;
+}
+
+export function makeArticleCacheId(articleId: string): string {
+  const id = articleId.startsWith(ARTICLE_CACHE_ID_PREFIX) ? articleId : ARTICLE_CACHE_ID_PREFIX + articleId.trim();
+  if (!isArticleCacheId(id)) throw new Error('Article ID is empty');
+  return id;
 }
 
 export function makeCacheKey(tweetId: string): string {
@@ -134,6 +161,7 @@ export function isValidCacheEntry(raw: unknown, expectedTweetId?: string): raw i
   return isRecord(raw) &&
     raw.schemaVersion === CACHE_SCHEMA_VERSION &&
     typeof raw.tweetId === 'string' && Boolean(raw.tweetId.trim()) &&
+    !raw.tweetId.startsWith(ARTICLE_CACHE_ID_PREFIX) && !Object.hasOwn(raw, 'blocks') &&
     (expectedTweetId === undefined || raw.tweetId === expectedTweetId) &&
     typeof raw.sourceHash === 'string' && Boolean(raw.sourceHash.trim()) &&
     typeof raw.sourcePreview === 'string' &&
@@ -144,8 +172,24 @@ export function isValidCacheEntry(raw: unknown, expectedTweetId?: string): raw i
     isValidTranslatedPost(raw.translated, raw.tweetId);
 }
 
+export function isValidArticleCacheEntry(raw: unknown, expectedCacheId?: string): raw is ArticleCacheEntry {
+  if (!isRecord(raw) || raw.schemaVersion !== CACHE_SCHEMA_VERSION) return false;
+  const { tweetId, blocks } = raw;
+  return typeof tweetId === 'string' && isArticleCacheId(tweetId) &&
+    (expectedCacheId === undefined || tweetId === expectedCacheId) &&
+    !Object.hasOwn(raw, 'translated') &&
+    typeof raw.sourceHash === 'string' && Boolean(raw.sourceHash.trim()) &&
+    typeof raw.sourcePreview === 'string' && raw.sourceTruncated === false &&
+    typeof raw.tier === 'string' && cacheTiers.has(raw.tier) &&
+    (raw.provider === 'chrome-offline' || raw.provider === 'openai') &&
+    isPositiveTimestamp(raw.createdAt) && isPositiveTimestamp(raw.updatedAt) &&
+    Array.isArray(blocks) && blocks.length > 0 &&
+    Array.from(blocks as unknown[]).every((block) => block === null || isValidTranslatedPost(block, tweetId)) &&
+    blocks.some((block: unknown) => block !== null);
+}
+
 export function isEntryExpired(
-  entry: TranslationCacheEntry,
+  entry: Pick<TranslationCacheEntry, 'updatedAt'>,
   nowMs: number,
   ttlMs = CACHE_TTL_MS,
 ): boolean {
@@ -233,11 +277,15 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
     const stored = await withTimeout(storage.get(keys), operationTimeoutMs);
     const nowMs = now();
     const toRemove: string[] = [];
-    const valid: TranslationCacheEntry[] = [];
+    const valid: Array<TranslationCacheEntry | ArticleCacheEntry> = [];
     for (const key of keys) {
       if (!Object.hasOwn(stored, key)) continue;
-      const entry = stored[key];
-      if (!isValidCacheEntry(entry, key.slice(CACHE_KEY_PREFIX.length))) {
+      const id = key.slice(CACHE_KEY_PREFIX.length);
+      const raw = stored[key];
+      const entry = id.startsWith(ARTICLE_CACHE_ID_PREFIX)
+        ? (isValidArticleCacheEntry(raw, id) ? raw : null)
+        : (isValidCacheEntry(raw, id) ? raw : null);
+      if (!entry) {
         result.removedInvalid += 1;
         toRemove.push(key);
       } else if (isEntryExpired(entry, nowMs, ttlMs)) {
@@ -263,9 +311,11 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
 
     const byKey = new Map<string, { tweetId: string; source: SourceFingerprint }>();
     for (const request of requests) {
+      if (request.tweetId.startsWith(ARTICLE_CACHE_ID_PREFIX)) continue;
       const key = makeCacheKey(request.tweetId);
       if (!byKey.has(key)) byKey.set(key, request);
     }
+    if (byKey.size === 0) return hits;
     const stored = await withTimeout(area.get([...byKey.keys()]), operationTimeoutMs);
     const nowMs = now();
     const staleCandidates: Array<{ key: string; observed: unknown }> = [];
@@ -317,6 +367,7 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
     },
     getMany,
     set: (entry) => runWriteInOrder(async () => {
+      if (entry.tweetId.startsWith(ARTICLE_CACHE_ID_PREFIX)) throw new Error('Reserved article cache ID');
       if (!area) return 'written';
 
       const key = makeCacheKey(entry.tweetId);
@@ -329,6 +380,55 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
       if (existing && preservesFullTranslation(existing, entry)) return 'skipped_full_priority';
 
       const record: TranslationCacheEntry = {
+        ...entry,
+        schemaVersion: CACHE_SCHEMA_VERSION,
+        createdAt: existing?.createdAt ?? nowMs,
+        updatedAt: nowMs,
+      };
+      await withTimeout(area.set({ [key]: record }), operationTimeoutMs);
+      const keys = await listCacheKeys(area);
+      if (keys.length > maxEntries) await cleanKeys(area, keys, evictionTarget);
+      return 'written';
+    }),
+    async getArticle(articleCacheId, source) {
+      if (!area || !isArticleCacheId(articleCacheId) || source.sourceTruncated !== false) return null;
+      const key = makeCacheKey(articleCacheId);
+      const stored = await withTimeout(area.get(key), operationTimeoutMs);
+      if (!Object.hasOwn(stored, key)) return null;
+      const observed = stored[key];
+      const isHit = (entry: unknown): entry is ArticleCacheEntry =>
+        isValidArticleCacheEntry(entry, articleCacheId) && !isEntryExpired(entry, now(), ttlMs) &&
+        entry.sourceHash === source.sourceHash;
+      if (isHit(observed)) return observed;
+
+      return runWriteInOrder(async () => {
+        const latest = await withTimeout(area.get(key), operationTimeoutMs);
+        if (!Object.hasOwn(latest, key)) return null;
+        const current = latest[key];
+        if (isHit(current)) return current;
+        const unchanged = isRecord(observed) && isRecord(current)
+          ? observed.updatedAt === current.updatedAt && observed.createdAt === current.createdAt &&
+            observed.sourceHash === current.sourceHash && observed.tier === current.tier &&
+            observed.provider === current.provider
+          : Object.is(observed, current);
+        if (unchanged) await removeWithTimeout(area, key);
+        return null;
+      });
+    },
+    setArticle: (entry) => runWriteInOrder(async () => {
+      if (!isArticleCacheId(entry.tweetId) || entry.sourceTruncated !== false) {
+        throw new Error('Invalid article cache ID or truncated source');
+      }
+      if (!area) return 'written';
+
+      const key = makeCacheKey(entry.tweetId);
+      const previous = (await withTimeout(area.get(key), operationTimeoutMs))[key];
+      const nowMs = now();
+      const existing = isValidArticleCacheEntry(previous, entry.tweetId) &&
+        !isEntryExpired(previous, nowMs, ttlMs) && previous.sourceHash === entry.sourceHash ? previous : null;
+      if (existing?.tier === 'llm' && entry.tier === 'free') return 'skipped_llm_priority';
+
+      const record: ArticleCacheEntry = {
         ...entry,
         schemaVersion: CACHE_SCHEMA_VERSION,
         createdAt: existing?.createdAt ?? nowMs,
