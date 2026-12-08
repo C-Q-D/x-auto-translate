@@ -91,6 +91,8 @@ export type OpenAIErrorCode =
   | 'OPENAI_RATE_LIMITED'
   | 'OPENAI_MODEL_OR_ENDPOINT_NOT_FOUND'
   | 'OPENAI_BAD_REQUEST'
+  | 'OPENAI_UNSUPPORTED_THINKING_OFF'
+  | 'OPENAI_UNSUPPORTED_REASONING'
   | 'OPENAI_SERVER_ERROR'
   | 'OPENAI_REDIRECT_BLOCKED'
   | 'OPENAI_TIMEOUT'
@@ -115,6 +117,8 @@ export interface OpenAIError {
   configSaved?: boolean;
   configSuperseded?: boolean;
   fallbackOpened?: boolean;
+  skipSave?: boolean;
+  action?: 'test' | 'list_models';
 }
 
 export type OpenAIResult<T> =
@@ -136,6 +140,8 @@ export function formatOpenAIErrorMessage(
     configSaved?: boolean;
     configSuperseded?: boolean;
     fallbackOpened?: boolean;
+    skipSave?: boolean;
+    action?: 'test' | 'list_models';
   },
 ): string {
   switch (code) {
@@ -165,6 +171,11 @@ export function formatOpenAIErrorMessage(
     case 'OPENAI_PERMISSION_DENIED':
       return '未授予该模型域名的访问权限，未发起请求';
     case 'OPENAI_PERMISSION_NEEDS_GESTURE':
+      if (options?.action === 'list_models' || options?.skipSave === true) {
+        return options.fallbackOpened === false
+          ? '未覆盖已保存模型，且未能自动打开独立窗口，请切换到非 X 标签页后点击扩展图标完成一次性域名授权后重试'
+          : '未覆盖已保存模型，请在新打开的独立窗口中重新打开对应配置并点击按钮完成一次性域名授权';
+      }
       if (options?.configSuperseded === true) {
         return options.fallbackOpened === false
           ? '检测到期间已有更新的配置并已保留，但未能自动打开独立窗口，请切换到非 X 标签页后点击扩展图标核对并点击「测试连接」完成一次性域名授权'
@@ -185,9 +196,17 @@ export function formatOpenAIErrorMessage(
     case 'OPENAI_RATE_LIMITED':
       return '请求过于频繁，触发接口限流，请稍后重试';
     case 'OPENAI_MODEL_OR_ENDPOINT_NOT_FOUND':
-      return '接口地址或模型名不可用，请核对 Base URL 与 Model';
+      return options?.action === 'list_models'
+        ? '模型列表接口不可用，请核对接口地址，也可直接手动输入模型名'
+        : '接口地址或模型名不可用，请核对 Base URL 与 Model';
     case 'OPENAI_BAD_REQUEST':
-      return '请求参数不被接口接受，请检查模型名与接口格式（需兼容 Chat Completions）';
+      return options?.action === 'list_models'
+        ? '获取模型列表请求被拒绝，请核对接口地址，也可直接手动输入模型名'
+        : '请求参数不被接口接受，请检查模型名与接口格式（需兼容 Chat Completions）';
+    case 'OPENAI_UNSUPPORTED_THINKING_OFF':
+      return '当前模型不支持关闭思考，建议改选「极低」「低」或「默认」';
+    case 'OPENAI_UNSUPPORTED_REASONING':
+      return '当前模型不支持所选推理强度，建议改选其他档位或「默认」';
     case 'OPENAI_SERVER_ERROR':
       return '模型服务暂时异常，请稍后重试';
     case 'OPENAI_REDIRECT_BLOCKED':
@@ -197,7 +216,9 @@ export function formatOpenAIErrorMessage(
     case 'OPENAI_NETWORK_ERROR':
       return '接口地址不可达或网络异常，请检查地址与网络连接';
     case 'OPENAI_INVALID_RESPONSE':
-      return '接口返回内容无效（非标准 Chat Completions 响应），请检查接口地址';
+      return options?.action === 'list_models'
+        ? '接口未返回有效的模型列表（或列表过大），可直接手动输入模型名'
+        : '接口返回内容无效（非标准 Chat Completions 响应），请检查接口地址';
     case 'OPENAI_CANCELLED':
       return '请求已取消';
   }

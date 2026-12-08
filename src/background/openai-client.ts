@@ -1,7 +1,13 @@
 import { formatOpenAIErrorMessage, openAIErrResult, openAIOkResult } from '../shared/errors.ts';
 import type { OpenAIErrorCode, OpenAIResult } from '../shared/errors.ts';
-import { validateOpenAIConfigForTest } from '../shared/openai-config.ts';
-import type { OpenAIConfig } from '../shared/openai-config.ts';
+import {
+  MAX_OPENAI_LISTED_MODELS,
+  buildReasoningRequestFields,
+  isLikelyChatModelId,
+  validateOpenAIConfigForListModels,
+  validateOpenAIConfigForTest,
+} from '../shared/openai-config.ts';
+import type { OpenAIConfig, OpenAIModelListItem, OpenAIReasoningMode } from '../shared/openai-config.ts';
 
 export const OPENAI_TEST_TIMEOUT_MS = 15_000;
 export const OPENAI_TRANSLATE_TIMEOUT_MS = 45_000;
@@ -127,21 +133,68 @@ function extractAssistantContent(parsed: Record<string, unknown>, rejectTruncate
   return joined.trim().length > 0 ? joined : null;
 }
 
-function mapErrorStatus(status: number, errorBody: Record<string, unknown> | null): OpenAIErrorCode {
+const reasoningParameter = /(?:reasoning_effort|thinking)/i;
+const unsupportedParameter = /(?:unsupported|invalid|not\s+supported|cannot\s+be\s+disabled|unknown|unrecognized|extra_forbidden)/i;
+
+function mapErrorStatus(
+  status: number,
+  errorBody: Record<string, unknown> | null,
+  reasoningMode?: OpenAIReasoningMode,
+): OpenAIErrorCode {
   const detail = isJsonObject(errorBody?.error) ? errorBody.error : null;
   const code = typeof detail?.code === 'string' ? detail.code.toLowerCase() : null;
   const type = typeof detail?.type === 'string' ? detail.type.toLowerCase() : null;
+  const isParameterError = status === 400 || status === 422;
+  if (status === 404 || (isParameterError && (code === 'model_not_found' || type === 'model_not_found'))) {
+    return 'OPENAI_MODEL_OR_ENDPOINT_NOT_FOUND';
+  }
+  if (isParameterError && reasoningMode !== undefined && reasoningMode !== 'default' && detail !== null) {
+    const { message, param } = detail;
+    if (typeof param !== 'string' || param === '' || reasoningParameter.test(param)) {
+      const errorFields = [message, param, code, type].filter((value) => typeof value === 'string').join(' ');
+      if (reasoningParameter.test(errorFields) && unsupportedParameter.test(errorFields)) {
+        return reasoningMode === 'off' ? 'OPENAI_UNSUPPORTED_THINKING_OFF' : 'OPENAI_UNSUPPORTED_REASONING';
+      }
+    }
+  }
   if (status === 402) return 'OPENAI_QUOTA_EXCEEDED';
   if (status === 429) {
     return code === 'insufficient_quota' || type === 'insufficient_quota'
       ? 'OPENAI_QUOTA_EXCEEDED'
       : 'OPENAI_RATE_LIMITED';
   }
-  if (status === 404 || (status === 400 && (code === 'model_not_found' || type === 'model_not_found'))) {
-    return 'OPENAI_MODEL_OR_ENDPOINT_NOT_FOUND';
-  }
   if (status === 408) return 'OPENAI_TIMEOUT';
   return status >= 400 && status <= 499 ? 'OPENAI_BAD_REQUEST' : 'OPENAI_INVALID_RESPONSE';
+}
+
+function immediateResponseError(response: Response): OpenAIErrorCode | null {
+  const { status } = response;
+  if (response.type === 'opaqueredirect' || (status >= 300 && status <= 399)) return 'OPENAI_REDIRECT_BLOCKED';
+  if (status === 401 || status === 403) return 'OPENAI_AUTH_FAILED';
+  if (status >= 500 && status <= 599) return 'OPENAI_SERVER_ERROR';
+  return null;
+}
+
+function hasJsonContentType(response: Response): boolean {
+  const contentType = response.headers.get('Content-Type');
+  return !contentType || /json/i.test(contentType);
+}
+
+async function readHttpErrorBody(
+  response: Response,
+  signal: AbortSignal,
+  reasoningMode?: OpenAIReasoningMode,
+): Promise<Record<string, unknown> | null> {
+  const { status } = response;
+  const hasReasoning = reasoningMode !== undefined && reasoningMode !== 'default';
+  const inspectError = status === 400 || status === 402 || status === 404 || status === 429 ||
+    (status === 422 && hasReasoning);
+  if (!inspectError || !hasJsonContentType(response)) {
+    safeCancelBody(response);
+    return null;
+  }
+  const body = await readBoundedResponseText(response, OPENAI_MAX_ERROR_BODY_BYTES, signal);
+  return body.ok ? parseJsonObject(body.text) : null;
 }
 
 function isRedirectError(error: unknown): boolean {
@@ -180,6 +233,7 @@ async function requestChatCompletion(options: OpenAIChatCompletionRequest): Prom
   let responseStatus: number | undefined;
 
   try {
+    const { baseUrl, model, reasoning } = validated.config;
     const fetchFn = options.fetchFn ?? fetch;
     const response = await raceWithAbort(fetchFn(validated.endpointUrl, {
       method: 'POST',
@@ -187,7 +241,7 @@ async function requestChatCompletion(options: OpenAIChatCompletionRequest): Prom
         'Content-Type': 'application/json',
         Authorization: `Bearer ${validated.config.apiKey}`,
       },
-      body: JSON.stringify({ model: validated.config.model, messages: options.messages }),
+      body: JSON.stringify({ model, messages: options.messages, ...buildReasoningRequestFields(baseUrl, model, reasoning) }),
       redirect: 'error',
       credentials: 'omit',
       cache: 'no-store',
@@ -196,32 +250,16 @@ async function requestChatCompletion(options: OpenAIChatCompletionRequest): Prom
 
     const { status } = response;
     responseStatus = status;
-    if (response.type === 'opaqueredirect' || (status >= 300 && status <= 399)) {
+    const immediateError = immediateResponseError(response);
+    if (immediateError !== null) {
       safeCancelBody(response);
-      return fail('OPENAI_REDIRECT_BLOCKED', status);
+      return fail(immediateError, status);
     }
-    if (status === 401 || status === 403) {
-      safeCancelBody(response);
-      return fail('OPENAI_AUTH_FAILED', status);
-    }
-    if (status >= 500 && status <= 599) {
-      safeCancelBody(response);
-      return fail('OPENAI_SERVER_ERROR', status);
-    }
-
-    const contentType = response.headers.get('Content-Type');
-    const isJson = !contentType || /json/i.test(contentType);
     if (status !== 200) {
-      let errorBody: Record<string, unknown> | null = null;
-      if (isJson && (status === 400 || status === 402 || status === 404 || status === 429)) {
-        const body = await readBoundedResponseText(response, OPENAI_MAX_ERROR_BODY_BYTES, controller.signal);
-        if (body.ok) errorBody = parseJsonObject(body.text);
-      } else {
-        safeCancelBody(response);
-      }
-      return fail(mapErrorStatus(status, errorBody), status);
+      const errorBody = await readHttpErrorBody(response, controller.signal, reasoning);
+      return fail(mapErrorStatus(status, errorBody, reasoning), status);
     }
-    if (!isJson) {
+    if (!hasJsonContentType(response)) {
       safeCancelBody(response);
       return fail('OPENAI_INVALID_RESPONSE', status);
     }
@@ -285,4 +323,73 @@ export async function translateWithOpenAI(
       { role: 'user', content: encodedText },
     ],
   });
+}
+
+export async function listOpenAIModels(
+  input: Pick<OpenAIConfig, 'baseUrl' | 'apiKey'>,
+  deps?: Pick<OpenAIChatCompletionRequest, 'fetchFn' | 'timeoutMs' | 'warn'>,
+): Promise<OpenAIResult<{ models: OpenAIModelListItem[]; truncated?: boolean }>> {
+  const action = 'list_models';
+  function fail(code: OpenAIErrorCode, httpStatus?: number): OpenAIResult<never> {
+    const status = httpStatus === undefined ? {} : { httpStatus };
+    deps?.warn?.('[x-auto-translate] openai request failed', { operation: 'list_openai_models', code, ...status });
+    return openAIErrResult({ code, message: formatOpenAIErrorMessage(code, { ...status, action }), action, ...status });
+  }
+
+  const validated = validateOpenAIConfigForListModels(input);
+  if (!validated.ok) return openAIErrResult(validated.error);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), deps?.timeoutMs ?? OPENAI_TEST_TIMEOUT_MS);
+  let responseStatus: number | undefined;
+  try {
+    const fetchFn = deps?.fetchFn ?? fetch;
+    const response = await raceWithAbort(fetchFn(validated.modelsUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${validated.apiKey}` },
+      redirect: 'error',
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: controller.signal,
+    }), controller.signal);
+
+    responseStatus = response.status;
+    const immediateError = immediateResponseError(response);
+    if (immediateError !== null) {
+      safeCancelBody(response);
+      return fail(immediateError, responseStatus);
+    }
+    if (responseStatus !== 200) {
+      const errorBody = await readHttpErrorBody(response, controller.signal);
+      return fail(mapErrorStatus(responseStatus, errorBody), responseStatus);
+    }
+    if (!hasJsonContentType(response)) {
+      safeCancelBody(response);
+      return fail('OPENAI_INVALID_RESPONSE', responseStatus);
+    }
+
+    const body = await readBoundedResponseText(response, OPENAI_MAX_SUCCESS_BODY_BYTES, controller.signal);
+    const parsed = body.ok ? parseJsonObject(body.text) : null;
+    if (parsed === null || 'error' in parsed || !Array.isArray(parsed.data)) {
+      return fail('OPENAI_INVALID_RESPONSE', responseStatus);
+    }
+
+    const models: OpenAIModelListItem[] = [];
+    const seen = new Set<string>();
+    const entries: unknown[] = parsed.data;
+    for (const item of entries) {
+      if (!isJsonObject(item) || typeof item.id !== 'string' || /[\u0000-\u001F\u007F]/u.test(item.id)) continue;
+      const id = item.id.trim();
+      if (id === '' || seen.has(id)) continue;
+      if (models.length === MAX_OPENAI_LISTED_MODELS) return openAIOkResult({ models, truncated: true });
+      seen.add(id);
+      models.push({ id, chat: isLikelyChatModelId(id) });
+    }
+    return openAIOkResult({ models });
+  } catch (error) {
+    if (controller.signal.aborted) return fail('OPENAI_TIMEOUT', responseStatus);
+    return fail(isRedirectError(error) ? 'OPENAI_REDIRECT_BLOCKED' : 'OPENAI_NETWORK_ERROR', responseStatus);
+  } finally {
+    clearTimeout(timer);
+  }
 }

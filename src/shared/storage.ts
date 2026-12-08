@@ -2,10 +2,15 @@ export const STORAGE_KEYS = {
   ENABLED: 'xat_enabled',
   BATCH_SIZE: 'xat_batch_size',
   OPENAI_CONFIG: 'xat_openai_config',
+  OPENAI_MODELS: 'xat_openai_models',
+  THEME: 'xat_theme',
 } as const;
 
 export const DEFAULT_ENABLED = true;
 export const DEFAULT_BATCH_SIZE = 20;
+export const PANEL_THEMES = ['system', 'light', 'dark'] as const;
+export type PanelTheme = (typeof PANEL_THEMES)[number];
+export const DEFAULT_PANEL_THEME: PanelTheme = 'system';
 const DEFAULT_STORAGE_TIMEOUT_MS = 3_000;
 export const DEFAULT_STORAGE_READ_TIMEOUT_MS = DEFAULT_STORAGE_TIMEOUT_MS;
 
@@ -116,4 +121,23 @@ export async function writeBatchSize(
   const parsed = typeof batchSize === 'number' ? parseBatchSize(batchSize) : null;
   if (parsed === null) throw new RangeError('Batch size must be a positive safe integer');
   await writeStorage(area, { [STORAGE_KEYS.BATCH_SIZE]: parsed }, timeoutMs);
+}
+
+export function parsePanelTheme(raw: unknown): PanelTheme | null {
+  return PANEL_THEMES.find((theme) => theme === raw) ?? null;
+}
+
+export async function readPanelTheme(area?: StorageAreaLike, timeoutMs?: number): Promise<PanelTheme> {
+  const resolved = area ?? (typeof chrome === 'undefined' ? undefined : chrome.storage?.local);
+  if (!resolved) return DEFAULT_PANEL_THEME;
+  const stored = await readStorage(resolved, STORAGE_KEYS.THEME, timeoutMs);
+  return parsePanelTheme(stored[STORAGE_KEYS.THEME]) ?? DEFAULT_PANEL_THEME;
+}
+
+export async function writePanelTheme(theme: PanelTheme, area?: StorageAreaLike, timeoutMs?: number): Promise<void> {
+  const parsed = parsePanelTheme(theme);
+  if (parsed === null) throw new RangeError('Invalid panel theme');
+  const resolved = area ?? (typeof chrome === 'undefined' ? undefined : chrome.storage?.local);
+  if (!resolved) throw new Error('Storage area unavailable');
+  await writeStorage(resolved, { [STORAGE_KEYS.THEME]: parsed }, timeoutMs);
 }

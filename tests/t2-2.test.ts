@@ -1241,21 +1241,22 @@ test('popup DOM contains only master toggle, batch size and offline language pac
   assert.equal(typeof initPopup, 'function');
 
   const { doc, toggle, status, batchInput, batchFeedback } = createPopupDom();
-  const main = doc.querySelector('main.popup');
+  const shell = doc.querySelector('section#ext-shell.ext-shell');
+  assert.ok(shell);
+  const main = doc.querySelector('main#main-panel.main-panel');
   assert.ok(main);
-  assert.equal(main.children.length, 5);
-  assert.equal(main.children[0].tagName, 'HEADER');
-  assert.equal(main.children[1].className, 'toggle-row');
-  assert.equal(main.children[2].className, 'setting-card');
-  assert.equal(main.children[3].tagName, 'SECTION');
-  assert.equal(main.children[3].classList.contains('offline-pack-section'), true);
-  assert.equal(main.children[4].tagName, 'SECTION');
-  assert.equal(main.children[4].classList.contains('openai-section'), true);
+  const tabs = [...doc.querySelectorAll('[role="tab"]')];
+  assert.deepEqual(tabs.map((el) => el.id), ['tab-general', 'tab-models']);
+  const panels = [...doc.querySelectorAll('[role="tabpanel"]')];
+  assert.deepEqual(panels.map((el) => el.id), ['panel-general', 'panel-models']);
+  assert.equal(panels[1].getAttribute('hidden'), 'until-found');
+  assert.ok(doc.querySelector('section.offline-pack-section'));
+  assert.ok(doc.querySelector('section#openai-section.openai-section'));
 
   const inputs = [...doc.querySelectorAll('input')];
   assert.deepEqual(
     inputs.map((el) => el.id),
-    ['master-toggle', 'batch-size-input', 'openai-base-url-input', 'openai-api-key-input', 'openai-model-input'],
+    ['master-toggle', 'batch-size-input'],
   );
   assert.equal(toggle.getAttribute('type'), 'checkbox');
   assert.equal(toggle.getAttribute('role'), 'switch');
@@ -1275,17 +1276,29 @@ test('popup DOM contains only master toggle, batch size and offline language pac
   assert.deepEqual(options.map((el) => el.getAttribute('value')), ['en', 'ja', 'ko', 'fr', 'de', 'es', 'ru']);
   assert.equal(options[0].hasAttribute('selected'), true);
   const buttons = [...doc.querySelectorAll('button')];
-  assert.deepEqual(buttons.map((el) => el.id), ['offline-download-btn', 'openai-api-key-toggle', 'openai-test-btn']);
+  assert.deepEqual(buttons.map((el) => el.id), [
+    'tab-general',
+    'tab-models',
+    'batch-dec-btn',
+    'batch-inc-btn',
+    'goto-models-btn',
+    'offline-download-btn',
+    'theme-btn-system',
+    'theme-btn-light',
+    'theme-btn-dark',
+    'empty-add-btn',
+    'add-model-btn',
+  ]);
   assert.equal(doc.querySelectorAll('textarea, a[href]').length, 0);
-  const sanitizedPopupHtml = popupHtml.replace('placeholder="https://api.openai.com/v1"', '');
-  for (const content of [sanitizedPopupHtml, popupCss, popupSource]) {
+  for (const content of [popupHtml, popupCss, popupSource]) {
     assert.equal(/https?:\/\//i.test(content), false);
   }
   assert.equal(/\binnerHTML\b/.test(popupSource), false);
   assert.equal(
-    /清空缓存|缓存时长|翻译源|双语|目标语言|提示词|黑白名单|费用|设置页|options_page|保存|大模型重翻/i.test(popupHtml),
+    /清空缓存|缓存时长|翻译源|双语|目标语言|提示词|黑白名单|费用|设置页|options_page|大模型重翻/i.test(popupHtml),
     false,
   );
+  assert.equal(/保存/.test(popupHtml.replace('仅保存在本机', '')), false);
 });
 
 test('popup disables controls while loading, then echoes default 20 and persisted values safely', async () => {
@@ -1298,8 +1311,11 @@ test('popup disables controls while loading, then echoes default 20 and persiste
   const loading = initPopup({
     doc: dom.doc,
     sendMessage(message) {
-      if (message.type === 'GET_OPENAI_CONFIG') {
-        return Promise.resolve({ ok: true, openaiConfig: { baseUrl: '', apiKey: '', model: '' } });
+      if (message.type === 'GET_OPENAI_MODELS') {
+        return Promise.resolve({ ok: true, openaiModels: { version: 2, activeId: null, profiles: [] } });
+      }
+      if (message.type === 'GET_THEME') {
+        return Promise.resolve({ ok: true, theme: 'system' });
       }
       sent.push(message.type);
       return message.type === 'GET_ENABLED' ? enabledDef.promise : batchDef.promise;
@@ -1685,8 +1701,11 @@ test('popup dispatches rapid SET_BATCH_SIZE messages immediately, ignores stale 
     sendMessage(message) {
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') {
-        return Promise.resolve({ ok: true, openaiConfig: { baseUrl: '', apiKey: '', model: '' } });
+      if (message.type === 'GET_OPENAI_MODELS') {
+        return Promise.resolve({ ok: true, openaiModels: { version: 2, activeId: null, profiles: [] } });
+      }
+      if (message.type === 'GET_THEME') {
+        return Promise.resolve({ ok: true, theme: 'system' });
       }
       const gate = deferred<null>();
       nullSendGates.push(gate);

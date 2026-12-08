@@ -12,15 +12,15 @@ trigger_paths: ["src/content/openai-codec.ts", "src/content/format-guard.ts", "s
 ## 检查步骤
 1. **零自动调用与密钥隔离红线**：
    - 检查 `src/content/index.ts` 与 `src/content/free-tier-translator.ts`：日常自动刷推（`handleArticleVisible`、`scanArticles`、`wakeStandby`、`enqueueTranslation`）及免费层双失败分支绝不触发 `TRANSLATE_WITH_OPENAI`；仅用户点击 `data-xat-llm-retranslate` 或 `data-xat-llm-retry` 时发起；X Article 长文手动点击 `data-xat-article-llm` 或 `data-xat-article-llm-retry` 发起的分块翻译由规则 `06-x-article-translation-guard.md` 管辖，不在此报越界。
-   - 检查 `src/shared/messages.ts` 与 `src/content/index.ts`：`TRANSLATE_WITH_OPENAI` 仅传 `{ type, requestId, tweetId, encodedText }`，内容脚本推文翻译链路不读取、不传输、不打印 `apiKey`；未配置与未授权统一以后台读取 `xat_openai_config` 与 `permissions.contains` 为准，两者均零外部 `fetch`。
+   - 检查 `src/shared/messages.ts` 与 `src/content/index.ts`：`TRANSLATE_WITH_OPENAI` 仅传 `{ type, requestId, tweetId, encodedText }`，内容脚本推文翻译链路不读取、不传输、不打印 `apiKey`；未配置与未授权统一以后台经 `readOpenAIModelsStore` 读取当前激活模型（保留 V1 `xat_openai_config` 读时迁移兼容）与 `permissions.contains` 为准，两者均零外部 `fetch`。
 2. **占位符编解码与 P0 链接排版保护**：
    - 检查 `src/content/format-guard.ts` 与 `src/content/chrome-offline-adapter.ts`：共用的 `anchorToken` 与码点实体追加 helper（如 `createTranslatedPostBuilder`）按 **Unicode 码点**（`Array.from(piece).length`）累加 `entities.*.indices`，不改变 `extractSourceDomSegments` 的既有合并/归一语义。
    - 检查 `src/content/openai-codec.ts`：
      - 编码前扫描原文文本片段避让占位符前缀碰撞；每个 `<a href>` 每次出现均分配独立编号（同帖重复出现的相同链接或 `@提及` 必须拥有不同 ID）。
      - 解码时把 `\r\n?` 统一为 `\n`，按**同一占位符 ID** 去重（不误删同帖原本重复出现的相同链接/提及），重建 `urls` / `userMentions` / `hashtags`；空或纯空白译文拒收（如返回 `null`）并映射为 `OPENAI_INVALID_RESPONSE`；缺失或被改坏的占位符交由既有 `buildProtectedTranslationBody` 复活或兜底渲染到 `data-xat-preserved-links`。
 3. **后台翻译代理与按标签页隔离取消**：
-   - 检查 `src/background/openai-client.ts`（及 `src/content/index.ts`）：单条推文仅发 **1 次** `TRANSLATE_WITH_OPENAI` / `POST /chat/completions` 请求（X Article 长文分块批译由规则 `06-x-article-translation-guard.md` 管辖）；系统提示词明确把用户消息视为待翻译纯数据（防提示词注入）、忠实直译、仅输出简体中文译文、严禁扩写/补充背景/解释说明/润色发挥或删减信息，并原样保留 `[[XATLINK*]]` 与 `[[XATBLOCK*]]` 占位符及段落/换行/列表/表情；`translateWithOpenAI` 复用 `requestOpenAIChatCompletion`，默认超时 `45_000ms`（不改动探活默认 `15_000ms`），保持 `redirect: 'error'`、`credentials: 'omit'`、`cache: 'no-store'`、不强传 `temperature`/`max_tokens`、仅读取 `choices[0].message.content`（忽略 `reasoning_content`）。
-   - 检查 `src/background/index.ts`：按 `sender.tab?.id` 隔离在途 `requestId -> AbortController` 映射（防跨标签页误取消）；在 `readOpenAIConfig` / `permissions.contains` 之前登记 `AbortController` 并在 `await` 后检查 `signal.aborted`；翻译路径绝不调用 `permissions.request` 或弹独立小窗；在请求结束（校验引用相等后清理）、`CANCEL_OPENAI_REQUEST` 与 `tabs.onRemoved` 时中止并清理。
+   - 检查 `src/background/openai-client.ts`（及 `src/content/index.ts`）：单条推文仅发 **1 次** `TRANSLATE_WITH_OPENAI` / `POST /chat/completions` 请求（X Article 长文分块批译由规则 `06-x-article-translation-guard.md` 管辖）；系统提示词明确把用户消息视为待翻译纯数据（防提示词注入）、忠实直译、仅输出简体中文译文、严禁扩写/补充背景/解释说明/润色发挥或删减信息，并原样保留 `[[XATLINK*]]` 与 `[[XATBLOCK*]]` 占位符及段落/换行/列表/表情；`translateWithOpenAI` 复用 `requestOpenAIChatCompletion`，默认超时 `45_000ms`（不改动探活默认 `15_000ms`），保持 `redirect: 'error'`、`credentials: 'omit'`、`cache: 'no-store'`、请求体在 `{ model, messages }` 外按单字段附带可选推理参数（`thinking: { type: 'disabled' }` 或 `reasoning_effort`，严禁同时发送两个字段）、不强传 `temperature`/`max_tokens`、仅读取 `choices[0].message.content`（忽略 `reasoning_content`）。
+   - 检查 `src/background/index.ts`：按 `sender.tab?.id` 隔离在途 `requestId -> AbortController` 映射（防跨标签页误取消）；在 `readOpenAIModelsStore` / `permissions.contains` 之前登记 `AbortController` 并在 `await` 后检查 `signal.aborted`；翻译路径绝不调用 `permissions.request` 或弹独立小窗；在请求结束（校验引用相等后清理）、`CANCEL_OPENAI_REQUEST` 与 `tabs.onRemoved` 时中止并清理。
 4. **独立调度、虚拟列表防竞态与取消生命周期**：
    - 检查 `src/content/index.ts`：手动重翻不进入免费层 `SerialTranslationQueue`、不扣减 `BatchScheduler` 配额；按 `tweetId` 维护 `pendingLlmTargets` 防同帖重复点击，发起时锁定捕获 `source` 指纹；`sendMessage` 返回后、挂载译文前先清理 `pendingLlmTargets`，防刚成功的译文被误挂回 `loading`。
    - 检查 `handleArticleVisible`、`scanArticles` 与 `commitLookup`：存在同 `sourceHash`（且同 `sourceTruncated`）的在途 `pendingLlmTargets` 时，将重挂载 `textEl` 并入目标集合；使用 `hasSettledRoot` 判定已定态根（不假设 `nextElementSibling === null`）；原为免费失败态时禁止重入免费层覆写为 `data-xat-state="loading"`，原为已译态挂载后同步恢复 `data-xat-llm-status="loading"`。
@@ -30,7 +30,7 @@ trigger_paths: ["src/content/openai-codec.ts", "src/content/format-guard.ts", "s
    - 检查 `data-xat-llm-status` 独立子行：加载中（`loading`）保留点击前视图并禁用同帖「大模型重翻」与免费「重试」；未配置与未授权（`hint`）分别显示固定文案 `未配置模型，请点击扩展图标完成配置` 与 `尚未授权该模型域名，请打开扩展面板点「测试连接」完成授权`（后者不同于 `src/shared/errors.ts` 的面板探活默认文案）且保留当前视图与「大模型重翻」可用；失败（`error`）原地更新子行（不替换根节点，保留「看原文」态）并提供 `data-xat-llm-retry="true"`（点击重调 OpenAI）；免费失败态改点免费 `data-xat-retry` 时先清掉旧 LLM 子行再走免费层。
 6. **24h `llm` 缓存优先、截断保护与阶段门控**：
    - 检查 `src/shared/cache.ts` 与 `src/content/index.ts`：大模型成功结果写入 `tier: 'llm'`、`provider: 'openai'`；`preservesFullTranslation` 在 `!existing.sourceTruncated && incoming.sourceTruncated && incoming.provider !== 'x-native'` 时返回 `true`（同时覆盖 `chrome-offline` 与 `openai`），且列表页本次 DOM 仍展示刚返回的大模型译文而不覆盖已有详情页全文缓存；编辑或过期后按免费层重翻。
-   - 阶段门控：**仅当本次审查意图锚点或工单未纳入对应能力时**，不得改动 `src/popup/*`，不得提前引入折叠帖原地自动展开或 X Article 长文双按钮（Wave 4 纳入后放行；面板 4 块结构永久边界由 `01` 核查）。
+   - 阶段门控：**仅当本次审查意图锚点或工单未纳入对应能力时**，不得改动 `src/popup/*`，不得提前引入未立项能力（设置面板 V2 双 Tab、主题与多模型边界由规则 `01` 与 `03` 核查）。
 
 ## 不查什么（防误报）
 - `src/background/openai-client.ts` 中 `requestChatCompletion` 对 `OPENAI_CANCELLED` 记录脱敏 `warn` 属 `tests/t3-1.test.ts` 既有契约，不报错；也不要求改动 `src/shared/errors.ts` 中 `OPENAI_PERMISSION_DENIED` 的面板探活默认文案。

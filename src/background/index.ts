@@ -8,11 +8,16 @@ import { formatOpenAIErrorMessage } from '../shared/errors.ts';
 import type { OpenAIError } from '../shared/errors.ts';
 import type { ContentCommandMessage, ExtensionMessage, ExtensionResponse } from '../shared/messages.ts';
 import {
+  getActiveOpenAIConfig,
   getDefaultOpenAIStorageArea,
   readOpenAIConfig,
+  readOpenAIModelsStore,
+  validateOpenAIConfigForListModels,
   validateOpenAIConfigForSave,
   validateOpenAIConfigForTest,
+  validateOpenAIModelsStoreForSave,
   writeOpenAIConfig,
+  writeOpenAIModelsStore,
 } from '../shared/openai-config.ts';
 import type { OpenAIConfig } from '../shared/openai-config.ts';
 import {
@@ -20,15 +25,18 @@ import {
   DEFAULT_ENABLED,
   STORAGE_KEYS,
   parseBatchSize,
+  parsePanelTheme,
   readBatchSize,
   readEnabled,
+  readPanelTheme,
   readStorage,
   writeBatchSize,
   writeEnabled,
+  writePanelTheme,
   writeStorage,
 } from '../shared/storage.ts';
 import type { StorageAreaLike } from '../shared/storage.ts';
-import { OPENAI_TRANSLATE_TIMEOUT_MS, testOpenAIConnection, translateWithOpenAI } from './openai-client.ts';
+import { OPENAI_TRANSLATE_TIMEOUT_MS, listOpenAIModels, testOpenAIConnection, translateWithOpenAI } from './openai-client.ts';
 
 export interface AlarmLike {
   name: string;
@@ -56,8 +64,8 @@ interface WindowLike {
   height?: number;
 }
 
-export const FALLBACK_WIDTH = 388;
-export const FALLBACK_HEIGHT = 700;
+export const FALLBACK_WIDTH = 556;
+export const FALLBACK_HEIGHT = 740;
 export const MIN_CLAMPED_FALLBACK_HEIGHT = 500;
 const FALLBACK_HEIGHT_MARGIN = 64;
 
@@ -235,6 +243,51 @@ async function checkOriginPermission(
   }
 }
 
+async function acquireOriginPermission(
+  permissions: PermissionsApiLike | null | undefined,
+  originPattern: string,
+  requestPermission: boolean,
+  warn?: BackgroundDeps['warn'],
+): Promise<'granted' | 'denied' | 'needs_gesture'> {
+  if (!permissions) return 'denied';
+  if (requestPermission) {
+    try {
+      // The request must start before the message listener loses the user gesture.
+      return await permissions.request({ origins: [originPattern] }) ? 'granted' : 'denied';
+    } catch (error) {
+      if (!isUserGesturePermissionError(error)) {
+        reportSanitizedFailure(warn, 'openai_permission_request', error);
+        return 'denied';
+      }
+    }
+  }
+
+  const alreadyGranted = await checkOriginPermission(permissions, originPattern, warn);
+  if (alreadyGranted === true) return 'granted';
+  return requestPermission && alreadyGranted === false ? 'needs_gesture' : 'denied';
+}
+
+async function openSettingsFallback(
+  openFallback: HandleMessageDeps['openFallback'],
+  warn?: BackgroundDeps['warn'],
+): Promise<boolean> {
+  if (!openFallback) return false;
+  try {
+    await openFallback();
+    return true;
+  } catch (error) {
+    reportSanitizedFailure(warn, 'open_settings_window', error);
+    return false;
+  }
+}
+
+function permissionNeedsGesture(options: Pick<OpenAIError,
+  'configSaved' | 'configSuperseded' | 'fallbackOpened' | 'skipSave' | 'action'
+>): ExtensionResponse {
+  const code = 'OPENAI_PERMISSION_NEEDS_GESTURE';
+  return openAIErrorResponse({ code, ...options, message: formatOpenAIErrorMessage(code, options) });
+}
+
 function isMessageSender(sender: unknown): sender is MessageSenderLike {
   return typeof sender === 'object' && sender !== null && 'tab' in sender &&
     typeof sender.tab === 'object' && sender.tab !== null && 'id' in sender.tab && typeof sender.tab.id === 'number';
@@ -256,6 +309,7 @@ function isNonBlankString(value: unknown): value is string {
 async function handleOpenAIConnectionTest(
   input: unknown,
   requestPermission: boolean,
+  skipSave: boolean,
   storageArea?: StorageAreaLike,
   warn?: BackgroundDeps['warn'],
   extraDeps?: HandleMessageDeps,
@@ -263,57 +317,35 @@ async function handleOpenAIConnectionTest(
   const validated = validateOpenAIConfigForTest(input);
   if (!validated.ok) return openAIErrorResponse(validated.error);
 
-  const versionArea = storageArea ?? getDefaultOpenAIStorageArea();
+  const versionArea = skipSave ? null : storageArea ?? getDefaultOpenAIStorageArea();
   const testSeq = versionArea ? allocateOpenAIConfigSeq(versionArea) : 0;
-  const permissions = resolvePermissions(extraDeps);
-  if (!permissions) return permissionDenied();
-  const origins = { origins: [validated.originPattern] };
-
-  if (requestPermission) {
-    try {
-      // Invoke request in the message listener's synchronous user gesture window.
-      const permissionPromise = Promise.resolve(permissions.request(origins));
-      if (!await permissionPromise) return permissionDenied();
-    } catch (error) {
-      if (!isUserGesturePermissionError(error)) {
-        reportSanitizedFailure(warn, 'openai_permission_request', error);
-        return permissionDenied();
-      }
-      const alreadyGranted = await checkOriginPermission(permissions, validated.originPattern, warn);
-      if (alreadyGranted === null) return permissionDenied();
-      if (alreadyGranted === false) {
-        let configSaved = false;
-        let configSuperseded = false;
-        try {
-          if (versionArea) {
-            const writeStatus = await writeOpenAIConfigIfLatest(validated.config, versionArea, testSeq);
-            configSaved = writeStatus === 'saved';
-            configSuperseded = writeStatus === 'superseded';
-          }
-        } catch (saveError) {
-          reportSanitizedFailure(warn, 'save_openai_config_before_fallback', saveError);
-        }
-        let fallbackOpened = false;
-        if (extraDeps?.openFallback) {
-          try {
-            await extraDeps.openFallback();
-            fallbackOpened = true;
-          } catch (fallbackError) {
-            reportSanitizedFailure(warn, 'open_settings_window', fallbackError);
-          }
-        }
-        const code = 'OPENAI_PERMISSION_NEEDS_GESTURE';
-        return openAIErrorResponse({
-          code,
-          configSaved,
-          ...(configSuperseded ? { configSuperseded } : {}),
-          fallbackOpened,
-          message: formatOpenAIErrorMessage(code, { configSaved, configSuperseded, fallbackOpened }),
-        });
-      }
+  const permission = await acquireOriginPermission(
+    resolvePermissions(extraDeps), validated.originPattern, requestPermission, warn,
+  );
+  if (permission === 'denied') return permissionDenied();
+  if (permission === 'needs_gesture') {
+    if (skipSave) {
+      const fallbackOpened = await openSettingsFallback(extraDeps?.openFallback, warn);
+      return permissionNeedsGesture({ skipSave: true, fallbackOpened });
     }
-  } else if (await checkOriginPermission(permissions, validated.originPattern, warn) !== true) {
-    return permissionDenied();
+
+    let configSaved = false;
+    let configSuperseded = false;
+    try {
+      if (versionArea) {
+        const writeStatus = await writeOpenAIConfigIfLatest(validated.config, versionArea, testSeq);
+        configSaved = writeStatus === 'saved';
+        configSuperseded = writeStatus === 'superseded';
+      }
+    } catch (error) {
+      reportSanitizedFailure(warn, 'save_openai_config_before_fallback', error);
+    }
+    const fallbackOpened = await openSettingsFallback(extraDeps?.openFallback, warn);
+    return permissionNeedsGesture({
+      configSaved,
+      ...(configSuperseded ? { configSuperseded } : {}),
+      fallbackOpened,
+    });
   }
 
   const result = await testOpenAIConnection(validated.config, {
@@ -323,19 +355,46 @@ async function handleOpenAIConnectionTest(
   });
   if (!result.ok) return openAIErrorResponse(result.error);
 
-  let writeStatus: 'saved' | 'superseded';
-  try {
-    if (!versionArea) throw new Error('Storage area unavailable');
-    writeStatus = await writeOpenAIConfigIfLatest(validated.config, versionArea, testSeq);
-  } catch (saveError) {
-    const errorName = reportSanitizedFailure(warn, 'save_openai_config_after_test', saveError);
-    return { ok: false, error: errorName };
+  let configSuperseded = false;
+  if (!skipSave) {
+    try {
+      if (!versionArea) throw new Error('Storage area unavailable');
+      configSuperseded = await writeOpenAIConfigIfLatest(validated.config, versionArea, testSeq) === 'superseded';
+    } catch (error) {
+      return { ok: false, error: reportSanitizedFailure(warn, 'save_openai_config_after_test', error) };
+    }
   }
   const { baseUrl, model } = validated.config;
   return {
     ok: true,
-    openaiTest: { connected: true, baseUrl, model, ...(writeStatus === 'superseded' ? { configSaved: false } : {}) },
+    openaiTest: { connected: true, baseUrl, model, ...(configSuperseded ? { configSaved: false } : {}) },
   };
+}
+
+async function handleOpenAIModelList(
+  input: unknown,
+  requestPermission: boolean,
+  warn?: BackgroundDeps['warn'],
+  extraDeps?: HandleMessageDeps,
+): Promise<ExtensionResponse> {
+  const validated = validateOpenAIConfigForListModels(input);
+  if (!validated.ok) return openAIErrorResponse(validated.error);
+
+  const permission = await acquireOriginPermission(
+    resolvePermissions(extraDeps), validated.originPattern, requestPermission, warn,
+  );
+  if (permission === 'denied') return permissionDenied();
+  if (permission === 'needs_gesture') {
+    const fallbackOpened = await openSettingsFallback(extraDeps?.openFallback, warn);
+    return permissionNeedsGesture({ action: 'list_models', fallbackOpened });
+  }
+
+  const result = await listOpenAIModels({ baseUrl: validated.baseUrl, apiKey: validated.apiKey }, {
+    fetchFn: extraDeps?.fetchFn,
+    timeoutMs: extraDeps?.openaiTimeoutMs,
+    warn,
+  });
+  return result.ok ? { ok: true, openaiModelList: result.data } : openAIErrorResponse(result.error);
 }
 
 export async function handleMessage(
@@ -372,7 +431,21 @@ export async function handleMessage(
       await runStorageWriteInOrder(area, () => writeBatchSize(parsed, area));
       return { ok: true, batchSize: parsed };
     }
+    if (message.type === 'GET_THEME') {
+      operation = 'get_theme';
+      return { ok: true, theme: await readPanelTheme(storageArea) };
+    }
+    if (message.type === 'SET_THEME') {
+      operation = 'set_theme';
+      const theme = parsePanelTheme('theme' in message ? message.theme : undefined);
+      if (theme === null) return { ok: false, error: 'INVALID_THEME' };
+      const area = storageArea ?? (typeof chrome === 'undefined' ? undefined : chrome.storage?.local);
+      if (!area) throw new Error('Storage area unavailable');
+      await runStorageWriteInOrder(area, () => writePanelTheme(theme, area));
+      return { ok: true, theme };
+    }
     handlingOpenAI = message.type === 'GET_OPENAI_CONFIG' || message.type === 'SET_OPENAI_CONFIG' ||
+      message.type === 'GET_OPENAI_MODELS' || message.type === 'SET_OPENAI_MODELS' || message.type === 'LIST_OPENAI_MODELS' ||
       message.type === 'TEST_OPENAI_CONNECTION' || message.type === 'TRANSLATE_WITH_OPENAI' ||
       message.type === 'CANCEL_OPENAI_REQUEST';
     if (message.type === 'GET_OPENAI_CONFIG') {
@@ -393,10 +466,39 @@ export async function handleMessage(
       });
       return { ok: true, openaiConfig: saved };
     }
+    if (message.type === 'GET_OPENAI_MODELS') {
+      operation = 'get_openai_models';
+      return { ok: true, openaiModels: await readOpenAIModelsStore(storageArea) };
+    }
+    if (message.type === 'SET_OPENAI_MODELS') {
+      operation = 'set_openai_models';
+      const validated = validateOpenAIModelsStoreForSave('store' in message ? message.store : undefined);
+      if (!validated.ok) return openAIErrorResponse(validated.error);
+      const area = storageArea ?? getDefaultOpenAIStorageArea();
+      if (!area) throw new Error('Storage area unavailable');
+      const seq = allocateOpenAIConfigSeq(area);
+      const saved = await runStorageWriteInOrder(area, async () => {
+        const store = await writeOpenAIModelsStore(validated.store, area);
+        openAIConfigCommittedSeq.set(area, Math.max(openAIConfigCommittedSeq.get(area) ?? 0, seq));
+        return store;
+      });
+      return { ok: true, openaiModels: saved };
+    }
+    if (message.type === 'LIST_OPENAI_MODELS') {
+      operation = 'list_openai_models';
+      return await handleOpenAIModelList(
+        message,
+        'requestPermission' in message && message.requestPermission === true,
+        warn,
+        extraDeps,
+      );
+    }
     if (message.type === 'TEST_OPENAI_CONNECTION') {
+      operation = 'test_openai_connection';
       return await handleOpenAIConnectionTest(
         'config' in message ? message.config : undefined,
         'requestPermission' in message && message.requestPermission === true,
+        'skipSave' in message && message.skipSave === true,
         storageArea,
         warn,
         extraDeps,
@@ -437,9 +539,9 @@ export async function handleMessage(
           await pendingWrite;
           if (controller.signal.aborted) return cancelledResponse();
         }
-        const stored = await readOpenAIConfig(area);
+        const store = await readOpenAIModelsStore(area);
         if (controller.signal.aborted) return cancelledResponse();
-        const validated = validateOpenAIConfigForTest(stored);
+        const validated = validateOpenAIConfigForTest(getActiveOpenAIConfig(store));
         if (!validated.ok) {
           const { code } = validated.error;
           return openAIErrorResponse(code === 'OPENAI_NOT_CONFIGURED'

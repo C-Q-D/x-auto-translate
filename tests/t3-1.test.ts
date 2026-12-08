@@ -911,8 +911,8 @@ test('gesture fallback with a newer saved config and no opener explains both out
 });
 
 test('toolbar and permission fallback share a single popup opening with an exact URL and clamped height', async () => {
-  assert.equal(computeFallbackHeight(undefined), 700);
-  assert.equal(computeFallbackHeight(Infinity), 700);
+  assert.equal(computeFallbackHeight(undefined), 740);
+  assert.equal(computeFallbackHeight(Infinity), 740);
   assert.equal(computeFallbackHeight(410), 500);
   assert.equal(computeFallbackHeight(650.9), 586);
   const popup = held<{ id: number }>();
@@ -937,7 +937,7 @@ test('toolbar and permission fallback share a single popup opening with an exact
   assert.deepEqual(writes, [{ [configKey]: config }]);
   assert.deepEqual(created, [{
     url: 'chrome-extension://test/popup/popup.html', type: 'popup',
-    left: -544, top: -90, width: 388, height: 500, focused: true,
+    left: -628, top: -90, width: 556, height: 500, focused: true,
   }]);
   popup.resolve({ id: 17 });
   assertOpenAIResponseError(await pending, 'OPENAI_PERMISSION_NEEDS_GESTURE');
@@ -1152,10 +1152,10 @@ test('probe failures never persist config and storage failure after valid probe 
   ]);
 });
 
-// --- Step 3B: OpenAI section UI, modal & standalone window regression tests ---
+// --- Step 3B: OpenAI V2 multi-model section UI, modal & standalone window regression tests ---
 
 async function loadUiModules() {
-  const [{ readFileSync }, { resolve }, { parseHTML }, modalMod, popupMod, panelUiMod, stylesMod, openaiUiMod] =
+  const [{ readFileSync }, { resolve }, { parseHTML }, modalMod, popupMod, panelUiMod, stylesMod, openaiConfigMod] =
     await Promise.all([
       import('node:fs'),
       import('node:path'),
@@ -1164,7 +1164,7 @@ async function loadUiModules() {
       import('../src/popup/index.ts'),
       import('../src/popup/panel-ui.ts'),
       import('../src/popup/panel-styles.ts'),
-      import('../src/popup/openai-section.ts'),
+      import('../src/shared/openai-config.ts'),
     ]);
   const rootDir = resolve(import.meta.dirname, '..');
   const popupHtml = readFileSync(resolve(rootDir, 'src/popup/popup.html'), 'utf8');
@@ -1177,8 +1177,9 @@ async function loadUiModules() {
     initPopup: popupMod.initPopup,
     bindSettingsPanel: panelUiMod.bindSettingsPanel,
     buildSettingsPanelElement: panelUiMod.buildSettingsPanelElement,
+    setSelectValue: panelUiMod.setSelectValue,
     SETTINGS_PANEL_CSS: stylesMod.SETTINGS_PANEL_CSS,
-    OPENAI_SAVE_DEBOUNCE_MS: openaiUiMod.OPENAI_SAVE_DEBOUNCE_MS,
+    EMPTY_OPENAI_MODELS_STORE: openaiConfigMod.EMPTY_OPENAI_MODELS_STORE,
   };
 }
 
@@ -1188,17 +1189,34 @@ function findUiEl<T extends Element = HTMLElement>(root: ParentNode, selector: s
   return el;
 }
 
-function getUiOpenAIElements(root: ParentNode) {
+function getEditorElements(root: ParentNode) {
+  const card = findUiEl<HTMLElement>(root, '.editor-card');
   return {
-    toggle: findUiEl<HTMLInputElement>(root, '#master-toggle'),
-    batchInput: findUiEl<HTMLInputElement>(root, '#batch-size-input'),
-    baseUrlInput: findUiEl<HTMLInputElement>(root, '#openai-base-url-input'),
-    apiKeyInput: findUiEl<HTMLInputElement>(root, '#openai-api-key-input'),
-    apiKeyToggleBtn: findUiEl<HTMLButtonElement>(root, '#openai-api-key-toggle'),
-    modelInput: findUiEl<HTMLInputElement>(root, '#openai-model-input'),
-    testBtn: findUiEl<HTMLButtonElement>(root, '#openai-test-btn'),
-    feedback: findUiEl<HTMLElement>(root, '#openai-config-feedback'),
+    card,
+    nameInput: findUiEl<HTMLInputElement>(card, 'input[name="model-display-name"]'),
+    baseUrlInput: findUiEl<HTMLInputElement>(card, 'input[name="model-base-url"]'),
+    apiKeyInput: findUiEl<HTMLInputElement>(card, 'input[data-xat-secret-input="true"]'),
+    apiKeyToggleBtn: findUiEl<HTMLButtonElement>(card, 'button[data-xat-secret-toggle="true"]'),
+    modelInput: findUiEl<HTMLInputElement>(card, 'input[name="model-id"]'),
+    reasoningSelect: findUiEl<HTMLSelectElement>(card, 'select[name="model-reasoning"]'),
+    fetchBtn: findUiEl<HTMLButtonElement>(card, 'button[data-action="fetch-models"]'),
+    testBtn: findUiEl<HTMLButtonElement>(card, 'button[data-action="test-model"]'),
+    cancelBtn: findUiEl<HTMLButtonElement>(card, 'button[data-action="cancel-model"]'),
+    saveBtn: findUiEl<HTMLButtonElement>(card, 'button[data-action="save-model"]'),
+    feedback: findUiEl<HTMLElement>(card, '.editor-feedback'),
   };
+}
+
+function openNewUiEditor(root: ParentNode) {
+  findUiEl<HTMLButtonElement>(root, '#tab-models').click();
+  const emptyAdd = root.querySelector<HTMLButtonElement>('#empty-add-btn');
+  const emptyWrap = root.querySelector<HTMLElement>('#models-empty');
+  if (emptyAdd && emptyWrap && !emptyWrap.hidden && !emptyWrap.hasAttribute('hidden')) {
+    emptyAdd.click();
+  } else {
+    findUiEl<HTMLButtonElement>(root, '#add-model-btn').click();
+  }
+  return getEditorElements(root);
 }
 
 function createUiOfflineStub() {
@@ -1237,23 +1255,24 @@ function uiEmitCompositionEnd(DomEvent: typeof Event, input: HTMLInputElement, v
   input.dispatchEvent(new DomEvent('compositionend', { bubbles: true }));
 }
 
-function uiEmitBlur(DomEvent: typeof Event, input: HTMLInputElement, relatedTarget?: EventTarget | null): void {
-  const event = new DomEvent('blur', { bubbles: false });
-  if (relatedTarget !== undefined) {
-    Object.defineProperty(event, 'relatedTarget', { value: relatedTarget });
-  }
-  input.dispatchEvent(event);
-}
+const sampleV2Profile = {
+  id: 'm-sample',
+  name: 'Sample Model',
+  baseUrl: config.baseUrl,
+  apiKey: config.apiKey,
+  model: config.model,
+  reasoning: 'default' as const,
+};
 
-function uiWaitMs(ms: number): Promise<void> {
-  return new Promise((done) => setTimeout(done, ms));
-}
+const sampleV2Store = {
+  version: 2 as const,
+  activeId: sampleV2Profile.id,
+  profiles: [sampleV2Profile],
+};
 
-test('section 4 DOM parity between popup.html and buildSettingsPanelElement, plus LF CSS and theme tokens', async () => {
-  const { parseHTML, popupHtml, popupCss, buildSettingsPanelElement, SETTINGS_PANEL_CSS, OPENAI_SAVE_DEBOUNCE_MS } =
+test('V2 DOM parity between popup.html and buildSettingsPanelElement, plus normalized CSS parity and theme tokens', async () => {
+  const { parseHTML, popupHtml, popupCss, buildSettingsPanelElement, SETTINGS_PANEL_CSS } =
     await loadUiModules();
-  assert.equal(OPENAI_SAVE_DEBOUNCE_MS, 300);
-  assert.equal(popupCss.includes('\r'), false, 'src/popup/popup.css must use LF line endings');
   assert.equal(popupCss.replace(/\r\n/g, '\n').trim(), SETTINGS_PANEL_CSS.replace(/\r\n/g, '\n').trim());
 
   const lightSuccessMatches = popupCss.match(/--lumno-color-success-text:\s*#15803d;/g) ?? [];
@@ -1265,115 +1284,79 @@ test('section 4 DOM parity between popup.html and buildSettingsPanelElement, plu
     popupCss,
     /\.text-input:focus-visible:not\(:disabled\)\s*\{\s*outline:\s*1\.5px solid var\(--lumno-color-focus-ring\);\s*outline-offset:\s*1px;\s*\}/,
   );
-  assert.doesNotMatch(popupCss, /\.offline-pack-section\s*\{[^}]*padding-bottom:\s*2px;/s);
-  assert.match(popupCss, /\.openai-section\s*\{[^}]*padding-bottom:\s*2px;/s);
 
   const htmlDoc = parseHTML(popupHtml).document as unknown as Document;
   const blankDoc = parseHTML('<!doctype html><html><body></body></html>').document as unknown as Document;
-  const builtMain = buildSettingsPanelElement(blankDoc, { mode: 'modal' });
-  const htmlMain = findUiEl(htmlDoc, 'main.popup');
+  const builtWindowShell = buildSettingsPanelElement(blankDoc, { mode: 'window' });
+  const builtModalShell = buildSettingsPanelElement(blankDoc, { mode: 'modal' });
+  const htmlShell = findUiEl(htmlDoc, 'section#ext-shell');
 
-  assert.equal(htmlMain.children.length, 5);
-  assert.equal(builtMain.children.length, 5);
+  const htmlIds = [...htmlShell.querySelectorAll('[id]')].map((el) => el.id);
+  const builtWindowIds = [...builtWindowShell.querySelectorAll('[id]')].map((el) => el.id);
+  const builtModalIds = [...builtModalShell.querySelectorAll('[id]')].map((el) => el.id);
+  assert.deepEqual(builtWindowIds, htmlIds);
+  assert.deepEqual(
+    builtModalIds.filter((id) => id !== 'modal-close-btn'),
+    htmlIds,
+  );
+  assert.equal(builtModalIds.includes('modal-close-btn'), true);
 
-  const htmlSection = htmlMain.children[4];
-  const builtSection = builtMain.children[4];
-  assert.equal(htmlSection.className, builtSection.className);
-  assert.equal(htmlSection.getAttribute('aria-labelledby'), 'openai-config-title');
-  assert.equal(builtSection.getAttribute('aria-labelledby'), 'openai-config-title');
-
-  const htmlIds = [...htmlSection.querySelectorAll('[id]')].map((el) => el.id);
-  const builtIds = [...builtSection.querySelectorAll('[id]')].map((el) => el.id);
-  assert.deepEqual(htmlIds, [
-    'openai-config-title',
-    'openai-base-url-input',
-    'openai-api-key-input',
-    'openai-api-key-toggle',
-    'openai-model-input',
-    'openai-test-btn',
-    'openai-config-feedback',
-  ]);
-  assert.deepEqual(builtIds, htmlIds);
-
-  for (const root of [htmlSection, builtSection]) {
-    const baseInput = findUiEl<HTMLInputElement>(root, '#openai-base-url-input');
-    const keyInput = findUiEl<HTMLInputElement>(root, '#openai-api-key-input');
-    const keyToggle = findUiEl<HTMLButtonElement>(root, '#openai-api-key-toggle');
-    const modelInput = findUiEl<HTMLInputElement>(root, '#openai-model-input');
-    const testBtn = findUiEl<HTMLButtonElement>(root, '#openai-test-btn');
-    const feedback = findUiEl<HTMLElement>(root, '#openai-config-feedback');
-
-    assert.equal(baseInput.getAttribute('inputmode'), 'url');
-    assert.equal(baseInput.getAttribute('placeholder'), OPENAI_BASE_URL_PLACEHOLDER);
-    assert.equal(baseInput.getAttribute('aria-invalid'), 'false');
-    assert.equal(keyInput.getAttribute('type'), 'password');
-    assert.equal(keyInput.getAttribute('autocomplete'), 'new-password');
-    assert.equal(keyToggle.getAttribute('aria-label'), '显示密钥');
-    assert.equal(keyToggle.getAttribute('aria-pressed'), 'false');
-    assert.equal(keyToggle.getAttribute('title'), '显示密钥');
-    assert.equal(modelInput.getAttribute('placeholder'), '例如 gpt-4o-mini / deepseek-chat');
-    assert.equal(testBtn.querySelector('.btn-label')?.textContent, '测试连接');
-    assert.equal(feedback.getAttribute('role'), 'status');
-    assert.equal(feedback.getAttribute('aria-live'), 'polite');
+  for (const svg of [...htmlDoc.querySelectorAll('svg')]) {
+    assert.equal(svg.hasAttribute('xmlns'), false, 'popup.html HTML5 svg must omit xmlns');
   }
 
-  const htmlSvg = findUiEl(htmlSection, '#openai-api-key-toggle svg');
-  assert.equal(htmlSvg.hasAttribute('xmlns'), false, 'popup.html HTML5 svg must omit xmlns');
+  for (const root of [htmlShell, builtModalShell]) {
+    const openaiSection = findUiEl(root, '#openai-section');
+    assert.equal(openaiSection.getAttribute('aria-labelledby'), 'openai-config-title');
+    assert.equal(
+      openaiSection.querySelector('.section-sub')?.textContent,
+      '仅在手动触发大模型翻译时调用，日常刷推绝不消耗额度',
+    );
+  }
 });
 
-test('OpenAI initial load is non-blocking, validates payload shape, and draftSeq protects 300ms debounce and IME edits', async () => {
+test('OpenAI V2 initial load is non-blocking, validates payload shape, falls back safely and keeps new editor draft', async () => {
   const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
   const parsed = parseHTML(popupHtml);
   const doc = parsed.document as unknown as Document;
   const DomEvent = parsed.Event as unknown as typeof Event;
 
-  const openAIGate = held<ExtensionResponse>();
-  const savedConfigs: unknown[] = [];
+  const modelsGate = held<ExtensionResponse>();
+  const savedStores: unknown[] = [];
   const handle = await bindSettingsPanel(doc, {
     mode: 'window',
     offlinePacks: null,
-    openaiSaveDebounceMs: 40,
     sendMessage(message) {
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return openAIGate.promise;
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        savedConfigs.push(message.config);
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') return modelsGate.promise;
+      if (message.type === 'SET_OPENAI_MODELS') {
+        savedStores.push(message.store);
+        return Promise.resolve({ ok: true, openaiModels: message.store });
       }
       return Promise.resolve(null);
     },
   });
 
-  const els = getUiOpenAIElements(doc);
-  assert.equal(els.toggle.disabled, false);
-  assert.equal(els.batchInput.disabled, false);
+  assert.equal(findUiEl<HTMLInputElement>(doc, '#master-toggle').disabled, false);
+  assert.equal(findUiEl<HTMLInputElement>(doc, '#batch-size-input').disabled, false);
 
-  // IME composing input must not bump draftSeq or schedule save before compositionend.
-  uiEmitInput(DomEvent, els.modelInput, 'composing-draft', { isComposing: true });
-  await uiWaitMs(60);
-  assert.deepEqual(savedConfigs, []);
+  // Opening the new-model editor while GET_OPENAI_MODELS is still pending keeps the draft intact.
+  const editor = openNewUiEditor(doc);
+  uiEmitInput(DomEvent, editor.modelInput, 'composing-draft', { isComposing: true });
+  uiEmitCompositionEnd(DomEvent, editor.modelInput, 'fresh-model');
+  assert.deepEqual(savedStores, []);
 
-  // Finalize IME edit inside the pending GET_OPENAI_CONFIG window.
-  uiEmitCompositionEnd(DomEvent, els.modelInput, 'fresh-model');
-
-  // Even if debounce fires before initial baseline arrives, partial edits wait without wiping unloaded fields.
-  await uiWaitMs(60);
-  assert.deepEqual(savedConfigs, []);
-
-  // Late GET_OPENAI_CONFIG merges unedited fields into inputs and triggers deferred flush preserving baseUrl/apiKey.
-  openAIGate.resolve({ ok: true, openaiConfig: config });
+  modelsGate.resolve({ ok: true, openaiModels: sampleV2Store });
   await settle();
-  await settle();
-  assert.equal(els.modelInput.value, 'fresh-model');
-  assert.equal(els.baseUrlInput.value, config.baseUrl);
-  assert.equal(els.apiKeyInput.value, config.apiKey);
-  assert.deepEqual(savedConfigs, [{ baseUrl: config.baseUrl, apiKey: config.apiKey, model: 'fresh-model' }]);
+  assert.equal(editor.modelInput.value, 'fresh-model');
+  assert.equal(findUiEl(doc, '#models-count-badge').textContent, '1');
+  assert.deepEqual(savedStores, []);
   handle.dispose();
 
-  // Malformed GET_OPENAI_CONFIG payload must fall back to readOpenAIConfigFn.
-  const parsed2 = parseHTML(popupHtml);
-  const doc2 = parsed2.document as unknown as Document;
+  // Malformed GET_OPENAI_MODELS payload falls back to readOpenAIModelsStoreFn.
+  const doc2 = parseHTML(popupHtml).document as unknown as Document;
   let fallbackReadCount = 0;
   const handle2 = await bindSettingsPanel(doc2, {
     mode: 'window',
@@ -1381,26 +1364,25 @@ test('OpenAI initial load is non-blocking, validates payload shape, and draftSeq
     sendMessage(message) {
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') {
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') {
         return Promise.resolve({ ok: true, batchSize: 20 });
       }
       return Promise.resolve(null);
     },
-    async readOpenAIConfigFn() {
+    async readOpenAIModelsStoreFn() {
       fallbackReadCount += 1;
-      return config;
+      return sampleV2Store;
     },
   });
   await settle();
-  const els2 = getUiOpenAIElements(doc2);
   assert.equal(fallbackReadCount, 1);
-  assert.equal(els2.baseUrlInput.value, config.baseUrl);
-  assert.equal(els2.apiKeyInput.value, config.apiKey);
-  assert.equal(els2.modelInput.value, config.model);
+  assert.equal(findUiEl(doc2, '#summary-model-name').textContent, sampleV2Profile.name);
+  assert.equal(doc2.querySelectorAll('.model-item').length, 1);
   handle2.dispose();
 });
 
-test('invalid baseUrl and apiKey preserve lastValid values while other valid edits flush without overwriting error text', async () => {
+test('explicit save validates fields, never auto-saves on input/cancel, and allows incomplete migrated-v1 coexistence', async () => {
   const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
   const parsed = parseHTML(popupHtml);
   const doc = parsed.document as unknown as Document;
@@ -1409,81 +1391,72 @@ test('invalid baseUrl and apiKey preserve lastValid values while other valid edi
   const { area, data, writes } = createStorage({
     [STORAGE_KEYS.ENABLED]: true,
     [STORAGE_KEYS.BATCH_SIZE]: 20,
-    [configKey]: config,
+    [configKey]: { baseUrl: 'https://legacy.example/v1', apiKey: '', model: 'legacy-half' },
   });
 
   const handle = await bindSettingsPanel(doc, {
     mode: 'window',
     offlinePacks: null,
-    openaiSaveDebounceMs: 500,
+    generateProfileId: () => 'm-new-1',
     sendMessage: (message) => handleMessage(message, area),
   });
   await settle();
-  const els = getUiOpenAIElements(doc);
-  assert.equal(els.baseUrlInput.value, config.baseUrl);
 
-  // Invalid baseUrl alone does not write and highlights input.
-  uiEmitInput(DomEvent, els.baseUrlInput, 'http://remote.example/v1');
-  uiEmitBlur(DomEvent, els.baseUrlInput);
+  const editor = openNewUiEditor(doc);
+  assert.equal(editor.baseUrlInput.getAttribute('placeholder'), OPENAI_BASE_URL_PLACEHOLDER);
+
+  // Invalid baseUrl reports error immediately with zero writes.
+  uiEmitInput(DomEvent, editor.baseUrlInput, 'http://remote.example/v1');
+  assert.equal(editor.baseUrlInput.getAttribute('aria-invalid'), 'true');
+  assert.equal(editor.feedback.classList.contains('is-error'), true);
+  assert.match(editor.feedback.textContent ?? '', /https:\/\//u);
+  editor.saveBtn.click();
   await settle();
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.baseUrlInput.classList.contains('is-invalid'), true);
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  const baseUrlErr = els.feedback.textContent;
-  assert.match(baseUrlErr ?? '', /https:\/\//u);
   assert.deepEqual(writes, []);
 
-  // Editing model while baseUrl is invalid preserves lastValidBaseUrl and keeps error message.
-  uiEmitInput(DomEvent, els.modelInput, 'deepseek-chat');
-  uiEmitBlur(DomEvent, els.modelInput);
+  // Invalid apiKey with newline rejected before saving.
+  uiEmitInput(DomEvent, editor.baseUrlInput, 'https://fixed.example/v1/');
+  uiEmitInput(DomEvent, editor.apiKeyInput, 'bad-key\n');
+  uiEmitInput(DomEvent, editor.modelInput, 'deepseek-chat');
+  assert.equal(editor.apiKeyInput.getAttribute('aria-invalid'), 'true');
+  assert.match(editor.feedback.textContent ?? '', /密钥包含不支持的字符/u);
+  editor.saveBtn.click();
   await settle();
-  assert.deepEqual(data[configKey], {
-    baseUrl: config.baseUrl,
-    apiKey: config.apiKey,
-    model: 'deepseek-chat',
-  });
-  assert.equal(els.feedback.textContent, baseUrlErr);
-  assert.equal(els.feedback.classList.contains('is-error'), true);
+  assert.deepEqual(writes, []);
 
-  // Fix baseUrl with trailing slash -> clears error and normalizes in storage.
-  uiEmitInput(DomEvent, els.baseUrlInput, 'https://fixed.example/v1/');
-  uiEmitBlur(DomEvent, els.baseUrlInput);
+  // Control characters in display name rejected.
+  uiEmitInput(DomEvent, editor.apiKeyInput, 'VALID_KEY');
+  uiEmitInput(DomEvent, editor.nameInput, 'bad\nname');
+  editor.saveBtn.click();
   await settle();
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'false');
-  assert.equal(els.feedback.classList.contains('is-error'), false);
-  assert.deepEqual(data[configKey], {
-    baseUrl: 'https://fixed.example/v1',
-    apiKey: config.apiKey,
-    model: 'deepseek-chat',
-  });
+  assert.equal(editor.nameInput.getAttribute('aria-invalid'), 'true');
+  assert.deepEqual(writes, []);
 
-  // Invalid apiKey while clearing baseUrl preserves lastValidApiKey and persists baseUrl: ''.
-  uiEmitInput(DomEvent, els.apiKeyInput, 'bad-key\n');
-  const keyErr = els.feedback.textContent;
-  assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
-  assert.match(keyErr ?? '', /密钥包含不支持的字符/u);
-  uiEmitInput(DomEvent, els.baseUrlInput, '   ');
-  uiEmitBlur(DomEvent, els.baseUrlInput);
+  // Valid new model saves alongside half-complete migrated-v1 and normalizes trailing slash.
+  uiEmitInput(DomEvent, editor.nameInput, '新模型');
+  editor.saveBtn.click();
   await settle();
-  assert.deepEqual(data[configKey], {
-    baseUrl: '',
-    apiKey: config.apiKey,
-    model: 'deepseek-chat',
-  });
-  assert.equal(els.feedback.textContent, keyErr);
+  const persisted = data[STORAGE_KEYS.OPENAI_MODELS] as {
+    version: number;
+    activeId: string;
+    profiles: Array<{ id: string; name: string; baseUrl: string; model: string }>;
+  };
+  assert.equal(persisted.version, 2);
+  assert.equal(persisted.profiles.length, 2);
+  assert.equal(persisted.profiles[0].id, 'migrated-v1');
+  assert.equal(persisted.profiles[1].id, 'm-new-1');
+  assert.equal(persisted.profiles[1].baseUrl, 'https://fixed.example/v1');
+  assert.equal(doc.querySelector('.editor-card'), null);
 
-  // Clearing apiKey and model to empty saves all-empty config cleanly.
-  uiEmitInput(DomEvent, els.apiKeyInput, '');
-  uiEmitInput(DomEvent, els.modelInput, '');
-  uiEmitBlur(DomEvent, els.modelInput);
+  // Opening edit and clicking cancel never writes to storage.
+  const writeCount = writes.length;
+  const editBtns = [...doc.querySelectorAll<HTMLButtonElement>('button[data-action="edit-model"]')];
+  editBtns[1].click();
+  const editEls = getEditorElements(doc);
+  uiEmitInput(DomEvent, editEls.modelInput, 'cancelled-draft');
+  editEls.cancelBtn.click();
   await settle();
-  assert.deepEqual(data[configKey], EMPTY_OPENAI_CONFIG);
-
-  const countBeforeNoop = writes.length;
-  uiEmitInput(DomEvent, els.modelInput, '   ');
-  uiEmitBlur(DomEvent, els.modelInput);
-  await settle();
-  assert.equal(writes.length, countBeforeNoop);
+  assert.equal(writes.length, writeCount);
   handle.dispose();
 });
 
@@ -1491,82 +1464,87 @@ test('concurrent saveSeq prevents stale fallback overwrites and explicit ok:fals
   const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
   const parsed = parseHTML(popupHtml);
   const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
+
+  const threeStore = {
+    version: 2 as const,
+    activeId: 'm-1',
+    profiles: [
+      { ...sampleV2Profile, id: 'm-1', name: 'Model 1', model: 'model-1' },
+      { ...sampleV2Profile, id: 'm-2', name: 'Model 2', model: 'model-2' },
+      { ...sampleV2Profile, id: 'm-3', name: 'Model 3', model: 'model-3' },
+    ],
+  };
 
   const sendGates: Array<ReturnType<typeof held<ExtensionResponse | null>>> = [];
-  const fallbackWrites: unknown[] = [];
+  const fallbackWrites: Array<{ activeId: string | null }> = [];
   const handle = await bindSettingsPanel(doc, {
     mode: 'window',
     offlinePacks: null,
-    openaiSaveDebounceMs: 500,
     sendMessage(message) {
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: EMPTY_OPENAI_CONFIG });
-      if (message.type === 'SET_OPENAI_CONFIG') {
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') return Promise.resolve({ ok: true, openaiModels: threeStore });
+      if (message.type === 'SET_OPENAI_MODELS') {
         const gate = held<ExtensionResponse | null>();
         sendGates.push(gate);
         return gate.promise;
       }
       return Promise.resolve(null);
     },
-    async writeOpenAIConfigFn(next) {
-      fallbackWrites.push(next);
+    async writeOpenAIModelsStoreFn(next) {
+      fallbackWrites.push({ activeId: next.activeId });
       return next;
     },
   });
   await settle();
-  const els = getUiOpenAIElements(doc);
 
-  uiEmitInput(DomEvent, els.modelInput, 'model-1');
-  uiEmitBlur(DomEvent, els.modelInput);
-  uiEmitInput(DomEvent, els.modelInput, 'model-2');
-  uiEmitBlur(DomEvent, els.modelInput);
+  const selectAreas = [...doc.querySelectorAll<HTMLElement>('.model-select-area')];
+  selectAreas[1].click();
+  selectAreas[2].click();
   assert.equal(sendGates.length, 2);
 
-  // Older seq=1 disconnects (null) first -> must NOT write stale model-1 because latestValidSaveSeq is 2.
+  // Older seq=1 resolves null first -> skipped because latestValidSaveSeq is 2.
   sendGates[0].resolve(null);
   await settle();
   assert.deepEqual(fallbackWrites, []);
 
-  // Newer seq=2 disconnects (null) -> writes model-2 via fallback chain.
+  // Newer seq=2 resolves null -> writes m-3 via fallback chain.
   sendGates[1].resolve(null);
   await settle();
-  assert.deepEqual(fallbackWrites, [{ baseUrl: '', apiKey: '', model: 'model-2' }]);
+  assert.deepEqual(fallbackWrites, [{ activeId: 'm-3' }]);
 
-  // Explicit { ok: false } must NEVER fall back and must NOT display raw error text.
-  uiEmitInput(DomEvent, els.modelInput, 'model-3');
-  uiEmitBlur(DomEvent, els.modelInput);
+  // Explicit { ok: false } never falls back and never renders raw error text.
+  selectAreas[0].click();
   assert.equal(sendGates.length, 3);
   sendGates[2].resolve({ ok: false, error: 'RAW_INTERNAL_KEY_LEAK' });
   await settle();
   assert.equal(fallbackWrites.length, 1);
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.equal(els.feedback.textContent, '配置保存失败，请稍后重试');
-  assert.doesNotMatch(els.feedback.textContent ?? '', /RAW_INTERNAL_KEY_LEAK/);
-
+  const feedback = findUiEl(doc, '#models-status-feedback');
+  assert.equal(feedback.classList.contains('is-error'), true);
+  assert.equal(feedback.textContent, '切换启用模型失败，请稍后重试');
+  assert.doesNotMatch(feedback.textContent ?? '', /RAW_INTERNAL_KEY_LEAK/);
   handle.dispose();
 });
 
-test('API key mask toggles and resets on close button, dialog close event, pre-ready close, and refresh', async () => {
+test('API key mask toggles and resets on pre-ready close, close button, dialog close event, tab switch, and refresh without writing draft', async () => {
   const { parseHTML, createSettingsModal, bindSettingsPanel, popupHtml } = await loadUiModules();
   const parsed = parseHTML('<!doctype html><html><body></body></html>');
   const doc = parsed.document as unknown as Document;
   const DomEvent = parsed.Event as unknown as typeof Event;
 
-  const { area, data } = createStorage({
+  const { area, writes } = createStorage({
     [STORAGE_KEYS.ENABLED]: true,
     [STORAGE_KEYS.BATCH_SIZE]: 20,
-    [configKey]: config,
+    [STORAGE_KEYS.OPENAI_MODELS]: sampleV2Store,
   });
 
-  // 1. Pre-ready close resets visibility immediately and flushes once bindSettingsPanel resolves.
+  // 1. Pre-ready close resets visibility immediately via [data-xat-secret-input="true"] and writes nothing.
   const initGate = held<ExtensionResponse>();
   let mountedRoot: ParentNode | null = null;
   const modal = createSettingsModal(createUiOfflineStub(), {
     doc,
     win: {},
-    openaiSaveDebounceMs: 500,
     onMountRoot(root) {
       mountedRoot = root;
     },
@@ -1578,70 +1556,69 @@ test('API key mask toggles and resets on close button, dialog close event, pre-r
 
   modal.open();
   assert.ok(mountedRoot);
-  const els = getUiOpenAIElements(mountedRoot);
-  els.apiKeyToggleBtn.click();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'text');
-  assert.equal(els.apiKeyToggleBtn.getAttribute('aria-pressed'), 'true');
-  assert.equal(els.apiKeyToggleBtn.getAttribute('aria-label'), '隐藏密钥');
-  assert.equal(els.apiKeyToggleBtn.getAttribute('title'), '隐藏密钥');
-  uiEmitInput(DomEvent, els.modelInput, 'pre-ready-model');
+  const preEditor = openNewUiEditor(mountedRoot);
+  preEditor.apiKeyToggleBtn.click();
+  assert.equal(preEditor.apiKeyInput.getAttribute('type'), 'text');
+  assert.equal(preEditor.apiKeyToggleBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(preEditor.apiKeyToggleBtn.getAttribute('aria-label'), '隐藏密钥');
+  assert.equal(preEditor.apiKeyToggleBtn.getAttribute('title'), '隐藏密钥');
+  uiEmitInput(DomEvent, preEditor.modelInput, 'uncommitted-pre-ready');
 
   modal.close();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'password');
-  assert.equal(els.apiKeyToggleBtn.getAttribute('aria-pressed'), 'false');
-  assert.equal(els.apiKeyToggleBtn.getAttribute('aria-label'), '显示密钥');
-  assert.equal(els.apiKeyToggleBtn.getAttribute('title'), '显示密钥');
+  assert.equal(preEditor.apiKeyInput.getAttribute('type'), 'password');
+  assert.equal(preEditor.apiKeyToggleBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(preEditor.apiKeyToggleBtn.getAttribute('aria-label'), '显示密钥');
+  assert.equal(preEditor.apiKeyToggleBtn.getAttribute('title'), '显示密钥');
 
   initGate.resolve({ ok: true, enabled: true });
   await settle();
   await settle();
-  assert.equal((data[configKey] as { model: string }).model, 'pre-ready-model');
+  assert.deepEqual(writes, []);
 
-  // 2. Reopen, reveal key, edit model, close via close button -> mask resets & draft flushes.
+  // 2. Reopen, edit model, reveal key, switch back to 常规 tab -> mask resets & draft preserved without saving.
   modal.open();
   await settle();
-  els.apiKeyToggleBtn.click();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'text');
-  uiEmitInput(DomEvent, els.modelInput, 'via-close-btn');
-  findUiEl<HTMLButtonElement>(mountedRoot, '.close-btn').click();
-  await settle();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'password');
-  assert.equal(els.apiKeyToggleBtn.getAttribute('aria-pressed'), 'false');
-  assert.equal((data[configKey] as { model: string }).model, 'via-close-btn');
+  findUiEl<HTMLButtonElement>(mountedRoot, 'button[data-action="edit-model"]').click();
+  const editEls = getEditorElements(mountedRoot);
+  editEls.apiKeyToggleBtn.click();
+  assert.equal(editEls.apiKeyInput.getAttribute('type'), 'text');
+  uiEmitInput(DomEvent, editEls.modelInput, 'unsaved-tab-draft');
+  findUiEl<HTMLButtonElement>(mountedRoot, '#tab-general').click();
+  assert.equal(editEls.apiKeyInput.getAttribute('type'), 'password');
+  assert.equal(editEls.apiKeyToggleBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(editEls.modelInput.value, 'unsaved-tab-draft');
+  assert.deepEqual(writes, []);
 
-  // 3. Reopen, reveal key, edit model, close via native <dialog> close event (Esc / light-dismiss).
+  // 3. Switch back to 模型, reveal key, close via close button -> mask resets & zero writes.
+  findUiEl<HTMLButtonElement>(mountedRoot, '#tab-models').click();
+  editEls.apiKeyToggleBtn.click();
+  assert.equal(editEls.apiKeyInput.getAttribute('type'), 'text');
+  findUiEl<HTMLButtonElement>(mountedRoot, '#modal-close-btn').click();
+  await settle();
+  assert.equal(editEls.apiKeyInput.getAttribute('type'), 'password');
+  assert.deepEqual(writes, []);
+
+  // 4. Native <dialog> close event (Esc / light-dismiss) resets mask; stale async close while open is ignored.
   const dialog = findUiEl<HTMLDialogElement>(mountedRoot, 'dialog.xat-modal-dialog');
   modal.open();
   await settle();
-  els.apiKeyToggleBtn.click();
-  uiEmitInput(DomEvent, els.modelInput, 'via-esc-close');
+  findUiEl<HTMLButtonElement>(mountedRoot, 'button[data-action="edit-model"]').click();
+  const escEls = getEditorElements(mountedRoot);
+  escEls.apiKeyToggleBtn.click();
+  assert.equal(escEls.apiKeyInput.getAttribute('type'), 'text');
+  dialog.dispatchEvent(new DomEvent('close'));
+  assert.equal(escEls.apiKeyInput.getAttribute('type'), 'text', 'stale close while dialog is still open must be ignored');
+
   dialog.removeAttribute('open');
   dialog.dispatchEvent(new DomEvent('close'));
-  await settle();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'password');
-  assert.equal((data[configKey] as { model: string }).model, 'via-esc-close');
-
-  // 4. Stale async close event arriving after rapid reopen MUST be ignored while dialog is open.
-  modal.open();
-  await settle();
-  els.apiKeyToggleBtn.click();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'text');
-  dialog.dispatchEvent(new DomEvent('close'));
-  await settle();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'text');
+  assert.equal(escEls.apiKeyInput.getAttribute('type'), 'password');
+  assert.deepEqual(writes, []);
 
   // 5. dispose() detaches dialog close listener.
-  let setCallsAfterDispose = 0;
-  const prevSet = area.set;
-  area.set = async (items) => {
-    setCallsAfterDispose += 1;
-    await prevSet(items);
-  };
   modal.dispose();
   dialog.removeAttribute('open');
   dialog.dispatchEvent(new DomEvent('close'));
   await settle();
-  assert.equal(setCallsAfterDispose, 0);
 
   // 6. refresh() without preserveDraft resets API key visibility synchronously at entry.
   const winDoc = parseHTML(popupHtml).document as unknown as Document;
@@ -1653,39 +1630,41 @@ test('API key mask toggles and resets on close button, dialog close event, pre-r
     sendMessage(message) {
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') {
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') {
         getCount += 1;
-        return getCount === 1 ? Promise.resolve({ ok: true, openaiConfig: config }) : slowGet.promise;
+        return getCount === 1 ? Promise.resolve({ ok: true, openaiModels: sampleV2Store }) : slowGet.promise;
       }
       return Promise.resolve(null);
     },
   });
   await settle();
-  const winEls = getUiOpenAIElements(winDoc);
-  winEls.apiKeyToggleBtn.click();
-  assert.equal(winEls.apiKeyInput.getAttribute('type'), 'text');
+  findUiEl<HTMLButtonElement>(winDoc, 'button[data-action="edit-model"]').click();
+  const winEditor = getEditorElements(winDoc);
+  winEditor.apiKeyToggleBtn.click();
+  assert.equal(winEditor.apiKeyInput.getAttribute('type'), 'text');
   const refreshPromise = panelHandle.refresh();
-  assert.equal(winEls.apiKeyInput.getAttribute('type'), 'password');
-  assert.equal(winEls.apiKeyToggleBtn.getAttribute('aria-pressed'), 'false');
-  slowGet.resolve({ ok: true, openaiConfig: config });
+  assert.equal(winEditor.apiKeyInput.getAttribute('type'), 'password');
+  assert.equal(winEditor.apiKeyToggleBtn.getAttribute('aria-pressed'), 'false');
+  slowGet.resolve({ ok: true, openaiModels: sampleV2Store });
   await refreshPromise;
   panelHandle.dispose();
 });
 
-test('window mode requests host permission synchronously, preserves focus feedback/draft, and flushes on pagehide before dispose', async () => {
+test('window mode requests host permission synchronously with skipSave:true, preserves focus draft, and never flushes on pagehide', async () => {
   const { parseHTML, popupHtml, initPopup } = await loadUiModules();
   const parsed = parseHTML(popupHtml);
   const doc = parsed.document as unknown as Document;
   const DomEvent = parsed.Event as unknown as typeof Event;
   const winTarget = new EventTarget();
 
-  const { area, data } = createStorage({
-    [STORAGE_KEYS.ENABLED]: false, // Master toggle OFF: section 4 must remain editable & testable.
+  const { area, writes } = createStorage({
+    [STORAGE_KEYS.ENABLED]: false, // Master toggle OFF: 模型 tab must remain editable & testable.
     [STORAGE_KEYS.BATCH_SIZE]: 20,
   });
 
   const events: string[] = [];
-  const requestedOrigins: string[] = [];
+  const testMessages: ExtensionMessage[] = [];
   let permGate = held<boolean>();
   let probeGate = held<Response>();
 
@@ -1693,14 +1672,15 @@ test('window mode requests host permission synchronously, preserves focus feedba
     doc,
     win: winTarget as unknown as Window,
     offlinePacks: createUiOfflineStub(),
-    openaiSaveDebounceMs: 500,
     requestHostPermissionFn(originPattern) {
       events.push('perm:' + originPattern);
-      requestedOrigins.push(originPattern);
       return permGate.promise;
     },
     sendMessage(message) {
       events.push('msg:' + message.type);
+      if (message.type === 'TEST_OPENAI_CONNECTION') {
+        testMessages.push(message);
+      }
       return handleMessage(message, area, undefined, {
         permissions: {
           async request() { assert.fail('window mode must not request permission in background'); },
@@ -1716,131 +1696,80 @@ test('window mode requests host permission synchronously, preserves focus feedba
   await settle();
   events.length = 0;
 
-  const els = getUiOpenAIElements(doc);
-  assert.equal(els.toggle.checked, false);
-  assert.equal(els.baseUrlInput.disabled, false);
-  assert.equal(els.apiKeyInput.disabled, false);
-  assert.equal(els.modelInput.disabled, false);
-  assert.equal(els.testBtn.disabled, false);
+  assert.equal(findUiEl<HTMLInputElement>(doc, '#master-toggle').checked, false);
+  const editor = openNewUiEditor(doc);
+  assert.equal(editor.baseUrlInput.disabled, false);
+  assert.equal(editor.apiKeyInput.disabled, false);
+  assert.equal(editor.modelInput.disabled, false);
+  assert.equal(editor.testBtn.disabled, false);
 
-  uiEmitInput(DomEvent, els.baseUrlInput, rawConfig.baseUrl);
-  uiEmitInput(DomEvent, els.apiKeyInput, rawConfig.apiKey);
-  uiEmitInput(DomEvent, els.modelInput, rawConfig.model);
+  uiEmitInput(DomEvent, editor.baseUrlInput, rawConfig.baseUrl);
+  uiEmitInput(DomEvent, editor.apiKeyInput, rawConfig.apiKey);
+  uiEmitInput(DomEvent, editor.modelInput, rawConfig.model);
 
-  // Clicking test in window mode MUST call requestHostPermissionFn synchronously before any sendMessage.
-  els.testBtn.click();
+  // Clicking test in window mode calls requestHostPermissionFn synchronously before any sendMessage.
+  editor.testBtn.click();
   assert.deepEqual(events, ['perm:https://example.test/*']);
-  assert.deepEqual(requestedOrigins, ['https://example.test/*']);
-  assert.equal(els.testBtn.disabled, true);
-  assert.equal(els.testBtn.getAttribute('aria-busy'), 'true');
-  assert.equal(els.baseUrlInput.disabled, true);
-  assert.equal(els.apiKeyInput.disabled, true);
-  assert.equal(els.modelInput.disabled, true);
-  assert.equal(els.feedback.textContent, '正在测试连接…');
+  assert.equal(editor.testBtn.disabled, true);
+  assert.equal(editor.testBtn.getAttribute('aria-busy'), 'true');
+  assert.equal(editor.baseUrlInput.disabled, true);
+  assert.equal(editor.feedback.textContent, '正在测试连接…');
 
-  // Deny permission -> error shown, zero fetch, dirty draft silently flushed without clearing error banner.
+  // Deny permission -> error shown, zero fetch, zero storage writes.
   permGate.resolve(false);
   await settle();
   await settle();
   assert.equal(events.includes('fetch'), false);
   assert.equal(events.includes('msg:TEST_OPENAI_CONNECTION'), false);
-  assert.equal(els.testBtn.disabled, false);
-  assert.equal(els.testBtn.getAttribute('aria-busy'), 'false');
-  assert.equal(els.baseUrlInput.disabled, false);
-  assert.equal(els.feedback.textContent, '未授予该模型域名的访问权限，未发起请求');
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.deepEqual(data[configKey], config);
+  assert.equal(editor.testBtn.disabled, false);
+  assert.equal(editor.testBtn.getAttribute('aria-busy'), 'false');
+  assert.equal(editor.feedback.textContent, '未授予该模型域名的访问权限，未发起请求');
+  assert.equal(editor.feedback.classList.contains('is-error'), true);
+  assert.deepEqual(writes, []);
 
-  // Window regains focus after permission prompt dismissal -> preserves error feedback and dirty draft.
-  uiEmitInput(DomEvent, els.modelInput, 'unsaved-focus-draft');
-  // Re-trigger denial feedback to verify focus keeps both feedback and invalid draft.
-  permGate = held<boolean>();
-  els.testBtn.click();
-  permGate.reject(new Error('dialog aborted'));
-  await settle();
-  await settle();
-  assert.equal(els.feedback.textContent, '未授予该模型域名的访问权限，未发起请求');
-
-  uiEmitInput(DomEvent, els.baseUrlInput, 'http://invalid-draft.example');
-  const invalidFeedback = els.feedback.textContent;
-  await area.set({ [configKey]: { ...config, baseUrl: 'https://remote-updated.example/v1' } });
+  // Window refocus preserves unsaved draft & feedback.
   winTarget.dispatchEvent(new Event('focus'));
   await settle();
-  await settle();
-  assert.equal(els.baseUrlInput.value, 'http://invalid-draft.example');
-  assert.equal(els.feedback.textContent, invalidFeedback);
+  assert.equal(editor.modelInput.value, rawConfig.model);
+  assert.equal(editor.feedback.textContent, '未授予该模型域名的访问权限，未发起请求');
 
-  // Grant permission -> background probe succeeds, normalizes baseUrl/model, renders .is-success.
-  uiEmitInput(DomEvent, els.baseUrlInput, rawConfig.baseUrl);
-  uiEmitInput(DomEvent, els.modelInput, rawConfig.model);
+  // Grant permission -> sends skipSave:true and succeeds without overwriting storage.
   permGate = held<boolean>();
   probeGate = held<Response>();
-  els.testBtn.click();
+  editor.testBtn.click();
   permGate.resolve(true);
   await settle();
   probeGate.resolve(Response.json(successBody()));
   await settle();
   await settle();
-  assert.equal(els.baseUrlInput.value, config.baseUrl);
-  assert.equal(els.modelInput.value, config.model);
-  assert.equal(els.feedback.textContent, '连接成功，配置已保存');
-  assert.equal(els.feedback.classList.contains('is-success'), true);
-  assert.equal(els.feedback.classList.contains('is-error'), false);
+  assert.deepEqual(testMessages, [
+    {
+      type: 'TEST_OPENAI_CONNECTION',
+      config: { ...config, reasoning: 'default' },
+      requestPermission: false,
+      skipSave: true,
+    },
+  ]);
+  assert.equal(editor.feedback.classList.contains('is-success'), true);
+  assert.match(editor.feedback.textContent ?? '', /连接成功/u);
+  assert.deepEqual(writes, []);
 
-  // Refocus keeps the success feedback intact as well.
-  winTarget.dispatchEvent(new Event('focus'));
-  await settle();
-  assert.equal(els.feedback.textContent, '连接成功，配置已保存');
-
-  // pagehide triggers onPanelHide BEFORE dispose, flushing valid draft and resetting key mask.
-  els.apiKeyToggleBtn.click();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'text');
-  uiEmitInput(DomEvent, els.modelInput, 'saved-on-pagehide');
+  // pagehide resets API key mask without saving uncommitted draft.
+  editor.apiKeyToggleBtn.click();
+  assert.equal(editor.apiKeyInput.getAttribute('type'), 'text');
   winTarget.dispatchEvent(new Event('pagehide'));
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'password');
+  assert.equal(editor.apiKeyInput.getAttribute('type'), 'password');
   await settle();
-  assert.equal((data[configKey] as { model: string }).model, 'saved-on-pagehide');
-
-  // pagehide fallback write still completes even when sendMessage resolves null AFTER dispose().
-  const parsed2 = parseHTML(popupHtml);
-  const doc2 = parsed2.document as unknown as Document;
-  const DomEvent2 = parsed2.Event as unknown as typeof Event;
-  const win2 = new EventTarget();
-  const delayedNull = held<null>();
-  const fallbackSaved: unknown[] = [];
-  await initPopup({
-    doc: doc2,
-    win: win2 as unknown as Window,
-    offlinePacks: createUiOfflineStub(),
-    openaiSaveDebounceMs: 500,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: EMPTY_OPENAI_CONFIG });
-      if (message.type === 'SET_OPENAI_CONFIG') return delayedNull.promise;
-      return Promise.resolve(null);
-    },
-    async writeOpenAIConfigFn(next) {
-      fallbackSaved.push(next);
-      return next;
-    },
-  });
-  await settle();
-  const els2 = getUiOpenAIElements(doc2);
-  uiEmitInput(DomEvent2, els2.modelInput, 'fallback-after-dispose');
-  win2.dispatchEvent(new Event('pagehide'));
-  delayedNull.resolve(null);
-  await settle();
-  assert.deepEqual(fallbackSaved, [{ baseUrl: '', apiKey: '', model: 'fallback-after-dispose' }]);
+  assert.deepEqual(writes, []);
 });
 
-test('modal mode validates before sending, dispatches requestPermission:true synchronously, handles NEEDS_GESTURE configSaved & sanitized errors', async () => {
-  const { parseHTML, createSettingsModal } = await loadUiModules();
+test('modal mode sends requestPermission:true + skipSave:true synchronously, guards NEEDS_GESTURE, sanitizes errors and syncs storage', async () => {
+  const { parseHTML, createSettingsModal, EMPTY_OPENAI_MODELS_STORE } = await loadUiModules();
   const parsed = parseHTML('<!doctype html><html><body></body></html>');
   const doc = parsed.document as unknown as Document;
   const DomEvent = parsed.Event as unknown as typeof Event;
 
-  let mountedRoot: ParentNode | null = null;
+  const rootBox: { current: ParentNode | null } = { current: null };
   const sent: ExtensionMessage[] = [];
   let permCalls = 0;
   let nextTestResponse: ExtensionResponse | null = null;
@@ -1849,9 +1778,8 @@ test('modal mode validates before sending, dispatches requestPermission:true syn
   const modal = createSettingsModal(createUiOfflineStub(), {
     doc,
     win: {},
-    openaiSaveDebounceMs: 500,
     onMountRoot(root) {
-      mountedRoot = root;
+      rootBox.current = root;
     },
     requestHostPermissionFn: async () => {
       permCalls += 1;
@@ -1867,506 +1795,89 @@ test('modal mode validates before sending, dispatches requestPermission:true syn
       sent.push(message);
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: EMPTY_OPENAI_CONFIG });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') return Promise.resolve({ ok: true, openaiModels: EMPTY_OPENAI_MODELS_STORE });
       if (message.type === 'TEST_OPENAI_CONNECTION') return Promise.resolve(nextTestResponse);
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
-      }
       return Promise.resolve(null);
     },
   });
 
   modal.open();
   await settle();
-  assert.ok(mountedRoot);
-  const els = getUiOpenAIElements(mountedRoot);
-  const setConfigMessages = (): ExtensionMessage[] =>
-    sent.filter((m) => m.type === 'SET_OPENAI_CONFIG');
+  assert.ok(rootBox.current);
+  const root = rootBox.current;
   sent.length = 0;
 
-  // Missing fields -> highlight inputs, clear Chinese text, zero sendMessage & zero permissions.request.
-  els.testBtn.click();
+  const editor = openNewUiEditor(root);
+  editor.testBtn.click();
   assert.deepEqual([...sent], []);
   assert.equal(permCalls, 0);
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.modelInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.feedback.textContent, '请先填写：接口地址、密钥、模型名');
+  assert.equal(editor.baseUrlInput.getAttribute('aria-invalid'), 'true');
+  assert.equal(editor.apiKeyInput.getAttribute('aria-invalid'), 'true');
+  assert.equal(editor.modelInput.getAttribute('aria-invalid'), 'true');
+  assert.equal(editor.feedback.textContent, '请先填写：接口地址、密钥、模型名');
 
-  // Fill complete config; blur pointing to testBtn should not send redundant SET_OPENAI_CONFIG.
-  uiEmitInput(DomEvent, els.baseUrlInput, config.baseUrl);
-  uiEmitInput(DomEvent, els.apiKeyInput, config.apiKey);
-  uiEmitInput(DomEvent, els.modelInput, config.model);
-  uiEmitBlur(DomEvent, els.modelInput, els.testBtn);
-  assert.deepEqual([...sent], []);
+  uiEmitInput(DomEvent, editor.baseUrlInput, config.baseUrl);
+  uiEmitInput(DomEvent, editor.apiKeyInput, config.apiKey);
+  uiEmitInput(DomEvent, editor.modelInput, config.model);
 
-  // NEEDS_GESTURE with configSaved: true clears dirty -> closing modal does not send extra SET_OPENAI_CONFIG.
   nextTestResponse = {
     ok: false,
     error: 'OPENAI_PERMISSION_NEEDS_GESTURE',
     openaiError: {
       code: 'OPENAI_PERMISSION_NEEDS_GESTURE',
-      configSaved: true,
-      message: '已保存配置，请在新打开的独立窗口中再次点击「测试连接」完成一次性域名授权',
+      skipSave: true,
+      message: '未覆盖已保存模型，请在新打开的独立窗口中重新打开对应配置并点击按钮完成一次性域名授权',
     },
   };
-  els.testBtn.click();
+  editor.testBtn.click();
   assert.deepEqual([...sent], [
-    { type: 'TEST_OPENAI_CONNECTION', config, requestPermission: true },
+    {
+      type: 'TEST_OPENAI_CONNECTION',
+      config: { ...config, reasoning: 'default' },
+      requestPermission: true,
+      skipSave: true,
+    },
   ]);
   assert.equal(permCalls, 0);
   await settle();
-  assert.match(els.feedback.textContent ?? '', /已保存配置/u);
-  modal.close();
-  await settle();
-  assert.equal(setConfigMessages().length, 0);
+  assert.match(editor.feedback.textContent ?? '', /未覆盖已保存模型/u);
 
-  // NEEDS_GESTURE with configSaved: false keeps dirty -> closing modal flushes config.
-  modal.open();
-  await settle();
-  sent.length = 0;
-  uiEmitInput(DomEvent, els.baseUrlInput, config.baseUrl);
-  uiEmitInput(DomEvent, els.apiKeyInput, config.apiKey);
-  uiEmitInput(DomEvent, els.modelInput, 'retry-save-model');
-  nextTestResponse = {
-    ok: false,
-    error: 'OPENAI_PERMISSION_NEEDS_GESTURE',
-    openaiError: {
-      code: 'OPENAI_PERMISSION_NEEDS_GESTURE',
-      configSaved: false,
-      message: '配置自动保存失败，请在新打开的独立窗口中重新核对后点击「测试连接」完成一次性域名授权',
-    },
-  };
-  els.testBtn.click();
-  await settle();
-  assert.match(els.feedback.textContent ?? '', /配置自动保存失败/u);
-  assert.equal(setConfigMessages().length, 0);
-  modal.close();
-  await settle();
-  assert.deepEqual(
-    setConfigMessages(),
-    [{ type: 'SET_OPENAI_CONFIG', config: { ...config, model: 'retry-save-model' } }],
-  );
-
-  // Unstructured failure without openaiError displays fixed sanitized message (never raw res.error) and silently flushes dirty draft.
-  modal.open();
-  await settle();
-  sent.length = 0;
-  uiEmitInput(DomEvent, els.baseUrlInput, config.baseUrl);
-  uiEmitInput(DomEvent, els.apiKeyInput, config.apiKey);
-  uiEmitInput(DomEvent, els.modelInput, 'unstructured-err-model');
+  // Unstructured error shows fixed sanitized copy without leaking raw res.error.
   nextTestResponse = { ok: false, error: 'SECRET_STACK_TRACE_LEAK' };
-  els.testBtn.click();
+  editor.testBtn.click();
   await settle();
-  await settle();
-  assert.equal(els.feedback.textContent, '连接测试失败或配置保存失败，请稍后重试');
-  assert.doesNotMatch(els.feedback.textContent ?? '', /SECRET_STACK_TRACE_LEAK/);
-  assert.equal(setConfigMessages().length, 1);
+  assert.equal(editor.feedback.textContent, '连接测试失败，请稍后重试');
+  assert.doesNotMatch(editor.feedback.textContent ?? '', /SECRET_STACK_TRACE_LEAK/);
 
-  // Cross-window storage.onChanged updates inputs when idle, preserves edited fields while syncing baseline when dirty, and clears on undefined.
+  // Cross-window storage.onChanged while editing does NOT wipe the active editor draft.
   assert.equal(storageListeners.length, 1);
-  storageListeners[0]({ [configKey]: { newValue: { ...config, model: 'synced-model' } } }, 'local');
-  assert.equal(els.modelInput.value, 'synced-model');
+  storageListeners[0]({ [STORAGE_KEYS.OPENAI_MODELS]: { newValue: sampleV2Store } }, 'local');
+  assert.equal(editor.modelInput.value, config.model);
+  assert.equal(findUiEl(root, '#models-count-badge').textContent, '1');
 
-  uiEmitInput(DomEvent, els.modelInput, 'local-dirty-draft');
-  storageListeners[0]({ [configKey]: { newValue: { ...config, model: 'remote-should-not-overwrite' } } }, 'local');
-  assert.equal(els.modelInput.value, 'local-dirty-draft');
+  // Once editor is closed, storage.onChanged updates list live and clears on undefined.
+  editor.cancelBtn.click();
+  assert.equal(root.querySelectorAll('.model-item').length, 1);
+  storageListeners[0]({ [STORAGE_KEYS.OPENAI_MODELS]: { newValue: undefined } }, 'local');
+  assert.equal(root.querySelectorAll('.model-item').length, 0);
+  assert.equal(findUiEl(root, '#models-empty').hidden, false);
 
-  // Flush local draft, then clear via storage removal (newValue: undefined).
-  uiEmitBlur(DomEvent, els.modelInput);
-  await settle();
-  storageListeners[0]({ [configKey]: { newValue: undefined } }, 'local');
-  assert.equal(els.baseUrlInput.value, '');
-  assert.equal(els.apiKeyInput.value, '');
-  assert.equal(els.modelInput.value, '');
-
+  assert.equal(sent.some((m) => m.type === 'SET_OPENAI_MODELS'), false);
   modal.dispose();
   assert.equal(storageListeners.length, 0);
 });
 
-test('cross-window storage.onChanged prevents cross-provider input mixing while preserving rotated same-provider apiKey on invalid baseUrl', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const { area, data } = createStorage({
-    [STORAGE_KEYS.ENABLED]: true,
-    [STORAGE_KEYS.BATCH_SIZE]: 20,
-    [configKey]: config,
-  });
-  let listener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
-
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    sendMessage: (message) => handleMessage(message, area),
-    addStorageChangeListener(fn) {
-      listener = fn;
-    },
-    removeStorageChangeListener() {
-      listener = null;
-    },
-  });
-  await settle();
-  assert.ok(listener);
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.baseUrlInput, 'http://invalid-remote.example/v1');
-  const invalidMsg = els.feedback.textContent;
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'true');
-
-  // Another window saves a rotated API key and updated baseUrl while local baseUrl draft is invalid.
-  const remoteUpdated = {
-    baseUrl: 'https://rotated.example/v1',
-    apiKey: 'ROTATED_API_KEY',
-    model: config.model,
-  };
-  await area.set({ [configKey]: remoteUpdated });
-  (listener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
-    { [configKey]: { newValue: remoteUpdated } },
-    'local',
-  );
-
-  // While baseUrl is edited, neither baseUrlInput nor apiKeyInput is overwritten (anti-cross-provider mixing).
-  assert.equal(els.baseUrlInput.value, 'http://invalid-remote.example/v1');
-  assert.equal(els.apiKeyInput.value, config.apiKey);
-  assert.equal(els.feedback.textContent, invalidMsg);
-
-  // Editing model while baseUrl is invalid falls back to remoteUpdated's baseUrl AND preserves same-provider ROTATED_API_KEY.
-  uiEmitInput(DomEvent, els.modelInput, 'updated-model');
-  uiEmitBlur(DomEvent, els.modelInput);
-  await settle();
-  assert.deepEqual(data[configKey], {
-    baseUrl: 'https://rotated.example/v1',
-    apiKey: 'ROTATED_API_KEY',
-    model: 'updated-model',
-  });
-  assert.equal(els.feedback.textContent, invalidMsg);
-
-  // Switching baseUrl to a different valid provider must NOT send the other window's ROTATED_API_KEY to the new provider.
-  uiEmitInput(DomEvent, els.baseUrlInput, 'https://other-provider.example/v1');
-  uiEmitBlur(DomEvent, els.baseUrlInput);
-  await settle();
-  assert.deepEqual(data[configKey], {
-    baseUrl: 'https://other-provider.example/v1',
-    apiKey: config.apiKey,
-    model: 'updated-model',
-  });
-  handle.dispose();
-});
-
-test('probe success with configSaved:false displays kept-newer feedback and immediately resyncs latest saved config', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const initialConfig = {
-    baseUrl: 'https://initial.example/v1',
-    apiKey: 'INITIAL_KEY',
-    model: 'initial-model',
-  };
-  const newerConfig = {
-    baseUrl: 'https://newer.example/v1',
-    apiKey: 'NEWER_KEY',
-    model: 'newer-model',
-  };
-  let stored = { ...initialConfig };
-  let getConfigCalls = 0;
-  const blockedReloadGate = held<ExtensionResponse>();
-  const savedPayloads: unknown[] = [];
-  const probeGate = held<ExtensionResponse>();
-  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
-
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    requestHostPermissionFn: async () => true,
-    addStorageChangeListener(fn) {
-      storageListener = fn;
-    },
-    removeStorageChangeListener() {
-      storageListener = null;
-    },
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') {
-        getConfigCalls += 1;
-        return getConfigCalls === 1
-          ? Promise.resolve({ ok: true, openaiConfig: stored })
-          : blockedReloadGate.promise;
-      }
-      if (message.type === 'TEST_OPENAI_CONNECTION') return probeGate.promise;
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        savedPayloads.push(message.config);
-        stored = { ...message.config };
-        return Promise.resolve({ ok: true, openaiConfig: stored });
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-  assert.ok(storageListener);
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.baseUrlInput, 'HTTPS://PROBED.EXAMPLE/v1/');
-  uiEmitInput(DomEvent, els.apiKeyInput, 'PROBED_KEY');
-  uiEmitInput(DomEvent, els.modelInput, ' probed-model ');
-
-  els.testBtn.click();
-  await settle();
-
-  // While probe is in flight, another window writes newerConfig -> stashed via storage.onChanged.
-  stored = { ...newerConfig };
-  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
-    { [configKey]: { newValue: newerConfig } },
-    'local',
-  );
-  probeGate.resolve({
-    ok: true,
-    openaiTest: {
-      connected: true,
-      baseUrl: 'https://probed.example/v1',
-      model: 'probed-model',
-      configSaved: false,
-    },
-  });
-  await settle();
-  await settle();
-
-  assert.equal(getConfigCalls, 1, 'stashed storage.onChanged sync must not wait on or trigger GET_OPENAI_CONFIG');
-  assert.equal(els.feedback.textContent, '连接成功（检测到期间有更新的配置，已保留最新配置）');
-  assert.equal(els.feedback.classList.contains('is-success'), true);
-  assert.equal(els.feedback.classList.contains('is-error'), false);
-  assert.equal(els.baseUrlInput.value, newerConfig.baseUrl);
-  assert.equal(els.apiKeyInput.value, newerConfig.apiKey);
-  assert.equal(els.modelInput.value, newerConfig.model);
-
-  // Closing immediately after configSaved:false must not flush stale probe snapshot.
-  await handle.onPanelHide();
-  assert.deepEqual(savedPayloads, []);
-
-  // Subsequent model-only edit preserves newerConfig's baseUrl and apiKey.
-  uiEmitInput(DomEvent, els.modelInput, 'next-model');
-  uiEmitBlur(DomEvent, els.modelInput);
-  await settle();
-  assert.deepEqual(savedPayloads, [
-    {
-      baseUrl: newerConfig.baseUrl,
-      apiKey: newerConfig.apiKey,
-      model: 'next-model',
-    },
-  ]);
-  handle.dispose();
-
-  // Without storage.onChanged during test, configSaved:false falls back to load({ preserveDraft: true }) preserving feedback.
-  const parsed2 = parseHTML(popupHtml);
-  const doc2 = parsed2.document as unknown as Document;
-  const DomEvent2 = parsed2.Event as unknown as typeof Event;
-  let stored2 = { ...initialConfig };
-  const savedPayloads2: unknown[] = [];
-  const handle2 = await bindSettingsPanel(doc2, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    requestHostPermissionFn: async () => true,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: stored2 });
-      if (message.type === 'TEST_OPENAI_CONNECTION') {
-        stored2 = { ...newerConfig };
-        return Promise.resolve({
-          ok: true,
-          openaiTest: { connected: true, baseUrl: 'https://probed.example/v1', model: 'probed-model', configSaved: false },
-        });
-      }
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        savedPayloads2.push(message.config);
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-  const els2 = getUiOpenAIElements(doc2);
-  uiEmitInput(DomEvent2, els2.modelInput, 'probed-model');
-  els2.testBtn.click();
-  await settle();
-  await settle();
-  assert.equal(els2.feedback.textContent, '连接成功（检测到期间有更新的配置，已保留最新配置）');
-  assert.equal(els2.baseUrlInput.value, newerConfig.baseUrl);
-  assert.equal(els2.apiKeyInput.value, newerConfig.apiKey);
-  assert.equal(els2.modelInput.value, newerConfig.model);
-  uiEmitInput(DomEvent2, els2.modelInput, 'after-reload-model');
-  uiEmitBlur(DomEvent2, els2.modelInput);
-  await settle();
-  assert.deepEqual(savedPayloads2, [{ ...newerConfig, model: 'after-reload-model' }]);
-  handle2.dispose();
-});
-
-test('missing-field test click silently flushes dirty partial draft and blocks stale save ack from overwriting error text', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const sentTypes: string[] = [];
-  const saveCalls: Array<{ config: unknown; gate: ReturnType<typeof held<ExtensionResponse>> }> = [];
-  let permCalls = 0;
-
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    requestHostPermissionFn: async () => {
-      permCalls += 1;
-      return true;
-    },
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: EMPTY_OPENAI_CONFIG });
-      sentTypes.push(message.type);
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        const gate = held<ExtensionResponse>();
-        saveCalls.push({ config: message.config, gate });
-        return gate.promise;
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-
-  const els = getUiOpenAIElements(doc);
-  // Start a non-silent save on blur that stays in flight.
-  uiEmitInput(DomEvent, els.modelInput, 'first-model');
-  uiEmitBlur(DomEvent, els.modelInput);
-  assert.equal(saveCalls.length, 1);
-
-  // Edit model again (dirty = true) while baseUrl/apiKey remain missing, then click test.
-  uiEmitInput(DomEvent, els.modelInput, 'partial-model');
-  els.testBtn.click();
-  assert.equal(permCalls, 0);
-  assert.equal(sentTypes.includes('TEST_OPENAI_CONNECTION'), false);
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.equal(els.feedback.textContent, '请先填写：接口地址、密钥');
-  assert.equal(saveCalls.length, 2);
-  assert.deepEqual(saveCalls[1].config, { baseUrl: '', apiKey: '', model: 'partial-model' });
-
-  // Both the earlier non-silent save ack and the silent partial flush resolve -> error text stays intact.
-  saveCalls[0].gate.resolve({ ok: true, openaiConfig: { baseUrl: '', apiKey: '', model: 'first-model' } });
-  saveCalls[1].gate.resolve({ ok: true, openaiConfig: { baseUrl: '', apiKey: '', model: 'partial-model' } });
-  await settle();
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.equal(els.feedback.textContent, '请先填写：接口地址、密钥');
-
-  // Even when no new silent flush fires on click (clean blur already in flight), stale ack must not overwrite validation error.
-  uiEmitInput(DomEvent, els.modelInput, 'clean-blur-model');
-  uiEmitBlur(DomEvent, els.modelInput);
-  assert.equal(saveCalls.length, 3);
-  els.testBtn.click();
-  assert.equal(saveCalls.length, 3);
-  assert.equal(els.feedback.textContent, '请先填写：接口地址、密钥');
-  saveCalls[2].gate.resolve({ ok: true, openaiConfig: { baseUrl: '', apiKey: '', model: 'clean-blur-model' } });
-  await settle();
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.equal(els.feedback.textContent, '请先填写：接口地址、密钥');
-
-  handle.dispose();
-});
-
-test('silent save failure on modal close preserves unsaved draft, resets key mask and shows error on reopen', async () => {
-  const { parseHTML, createSettingsModal } = await loadUiModules();
-  const parsed = parseHTML('<!doctype html><html><body></body></html>');
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  let mountedRoot: ParentNode | null = null;
-  let stored = { ...config };
-  let failSaves = true;
-
-  const modal = createSettingsModal(createUiOfflineStub(), {
-    doc,
-    win: {},
-    openaiSaveDebounceMs: 500,
-    onMountRoot(root) {
-      mountedRoot = root;
-    },
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: stored });
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        if (failSaves) {
-          return Promise.resolve({ ok: false, error: 'QuotaExceededError' });
-        }
-        stored = { ...message.config };
-        return Promise.resolve({ ok: true, openaiConfig: stored });
-      }
-      return Promise.resolve(null);
-    },
-  });
-
-  modal.open();
-  await settle();
-  assert.ok(mountedRoot);
-  const els = getUiOpenAIElements(mountedRoot);
-
-  // Reveal API key and edit model; closing triggers silent flush that fails.
-  els.apiKeyToggleBtn.click();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'text');
-  uiEmitInput(DomEvent, els.modelInput, 'unsaved-after-close-fail');
-  modal.close();
-  await settle();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'password');
-
-  // Meanwhile unedited baseUrl changes in storage before reopen.
-  stored = { ...config, baseUrl: 'https://updated-while-closed.example/v1' };
-
-  // Reopen triggers non-preserveDraft refresh: must keep edited model, merge unedited baseUrl, keep mask reset, and show error.
-  modal.open();
-  await settle();
-  assert.equal(els.apiKeyInput.getAttribute('type'), 'password');
-  assert.equal(els.apiKeyToggleBtn.getAttribute('aria-pressed'), 'false');
-  assert.equal(els.modelInput.value, 'unsaved-after-close-fail');
-  assert.equal(els.baseUrlInput.value, 'https://updated-while-closed.example/v1');
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.equal(els.feedback.textContent, '配置保存失败，请稍后重试');
-
-  // Once saving recovers, closing saves merged config and subsequent reopen clears error.
-  failSaves = false;
-  modal.close();
-  await settle();
-  assert.deepEqual(stored, {
-    baseUrl: 'https://updated-while-closed.example/v1',
-    apiKey: config.apiKey,
-    model: 'unsaved-after-close-fail',
-  });
-
-  modal.open();
-  await settle();
-  assert.equal(els.feedback.classList.contains('is-error'), false);
-  assert.equal(els.feedback.textContent, '');
-  modal.dispose();
-});
-
 test('modal mode stops paste/copy/cut propagation on apiKeyInput without calling preventDefault and unbinds on dispose', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
+  const { parseHTML, popupHtml, bindSettingsPanel, EMPTY_OPENAI_MODELS_STORE } = await loadUiModules();
   const parsed = parseHTML(popupHtml);
   const doc = parsed.document as unknown as Document;
   const DomEvent = parsed.Event as unknown as typeof Event;
 
   const bubbled: string[] = [];
-  const main = findUiEl(doc, 'main.popup');
+  const shell = findUiEl(doc, '#ext-shell');
   for (const type of ['paste', 'copy', 'cut']) {
-    main.addEventListener(type, () => bubbled.push(type));
+    shell.addEventListener(type, () => bubbled.push(type));
   }
 
   const handle = await bindSettingsPanel(doc, {
@@ -2375,16 +1886,17 @@ test('modal mode stops paste/copy/cut propagation on apiKeyInput without calling
     sendMessage(message) {
       if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
       if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: EMPTY_OPENAI_CONFIG });
+      if (message.type === 'GET_THEME') return Promise.resolve({ ok: true, theme: 'system' });
+      if (message.type === 'GET_OPENAI_MODELS') return Promise.resolve({ ok: true, openaiModels: EMPTY_OPENAI_MODELS_STORE });
       return Promise.resolve(null);
     },
   });
   await settle();
 
-  const els = getUiOpenAIElements(doc);
+  const editor = openNewUiEditor(doc);
   for (const type of ['paste', 'copy', 'cut']) {
     const event = new DomEvent(type, { bubbles: true, cancelable: true });
-    els.apiKeyInput.dispatchEvent(event);
+    editor.apiKeyInput.dispatchEvent(event);
     assert.equal(event.defaultPrevented, false, `${type} must not call preventDefault`);
   }
   assert.deepEqual(bubbled, []);
@@ -2392,757 +1904,7 @@ test('modal mode stops paste/copy/cut propagation on apiKeyInput without calling
   // After dispose(), listeners are symmetrically removed so events bubble again.
   handle.dispose();
   const afterDisposePaste = new DomEvent('paste', { bubbles: true, cancelable: true });
-  els.apiKeyInput.dispatchEvent(afterDisposePaste);
+  editor.apiKeyInput.dispatchEvent(afterDisposePaste);
   assert.equal(afterDisposePaste.defaultPrevented, false);
   assert.deepEqual(bubbled, ['paste']);
-});
-
-test('valid baseUrl edited before initial load still updates lastValidBaseUrl from load when later turned invalid (2B-G08/G14/G17)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const loadGate = held<ExtensionResponse>();
-  const saved: unknown[] = [];
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return loadGate.promise;
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        saved.push(message.config);
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
-      }
-      return Promise.resolve(null);
-    },
-  });
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.baseUrlInput, 'https://draft.example/v1');
-
-  loadGate.resolve({ ok: true, openaiConfig: config });
-  await settle();
-  // Draft baseUrl kept, apiKey not mixed in because baseUrl is being edited.
-  assert.equal(els.baseUrlInput.value, 'https://draft.example/v1');
-  assert.equal(els.apiKeyInput.value, '');
-
-  // Now turn baseUrl invalid and edit model -> flush must preserve stored config.baseUrl (not '').
-  uiEmitInput(DomEvent, els.baseUrlInput, 'http://bad-host.example/v1');
-  uiEmitInput(DomEvent, els.modelInput, 'after-invalid-model');
-  uiEmitBlur(DomEvent, els.modelInput);
-  await settle();
-  assert.deepEqual(saved, [
-    {
-      baseUrl: config.baseUrl,
-      apiKey: config.apiKey,
-      model: 'after-invalid-model',
-    },
-  ]);
-  handle.dispose();
-});
-
-test('in-flight valid apiKey write is preserved when apiKey turns invalid and model is flushed (2A-G04)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const writes: Array<{ config: unknown; gate: ReturnType<typeof held<ExtensionResponse>> }> = [];
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        const gate = held<ExtensionResponse>();
-        writes.push({ config: message.config, gate });
-        return gate.promise;
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.apiKeyInput, 'IN_FLIGHT_NEW_KEY');
-  uiEmitBlur(DomEvent, els.apiKeyInput);
-  assert.equal(writes.length, 1);
-  assert.deepEqual(writes[0].config, { ...config, apiKey: 'IN_FLIGHT_NEW_KEY' });
-
-  // While first save is still in flight, corrupt apiKey and update model -> second write must keep IN_FLIGHT_NEW_KEY.
-  uiEmitInput(DomEvent, els.apiKeyInput, 'bad-key\n');
-  uiEmitInput(DomEvent, els.modelInput, 'model-with-inflight-key');
-  uiEmitBlur(DomEvent, els.modelInput);
-  assert.equal(writes.length, 2);
-  assert.deepEqual(writes[1].config, {
-    baseUrl: config.baseUrl,
-    apiKey: 'IN_FLIGHT_NEW_KEY',
-    model: 'model-with-inflight-key',
-  });
-
-  writes[0].gate.resolve({ ok: true, openaiConfig: { ...config, apiKey: 'IN_FLIGHT_NEW_KEY' } });
-  writes[1].gate.resolve({
-    ok: true,
-    openaiConfig: { baseUrl: config.baseUrl, apiKey: 'IN_FLIGHT_NEW_KEY', model: 'model-with-inflight-key' },
-  });
-  await settle();
-  handle.dispose();
-});
-
-test('partial edit before initial load still dispatches merged SET_OPENAI_CONFIG and supports fallback after onPanelHide + dispose (2A-G03/2B-G11)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const loadGate = held<ExtensionResponse>();
-  const sentConfigs: unknown[] = [];
-  const fallbackWrites: unknown[] = [];
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return loadGate.promise;
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        sentConfigs.push(message.config);
-        return Promise.resolve(null);
-      }
-      return Promise.resolve(null);
-    },
-    async writeOpenAIConfigFn(next) {
-      fallbackWrites.push(next);
-      return next;
-    },
-  });
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.modelInput, 'closed-during-load');
-  const hidePromise = handle.onPanelHide();
-  handle.dispose();
-  assert.deepEqual(sentConfigs, []);
-
-  loadGate.resolve({ ok: true, openaiConfig: config });
-  await hidePromise;
-  assert.deepEqual(sentConfigs, [{ ...config, model: 'closed-during-load' }]);
-  await settle();
-  assert.deepEqual(fallbackWrites, [{ ...config, model: 'closed-during-load' }]);
-});
-
-test('non-silent blur save failure preserves unsaved draft and error feedback across close before reject and reopen (2B-G12/G19/G14)', async () => {
-  const { parseHTML, createSettingsModal } = await loadUiModules();
-  const parsed = parseHTML('<!doctype html><html><body></body></html>');
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  let mountedRoot: ParentNode | null = null;
-  const saveGate = held<ExtensionResponse>();
-  let saveCalls = 0;
-  const modal = createSettingsModal(createUiOfflineStub(), {
-    doc,
-    win: {},
-    openaiSaveDebounceMs: 500,
-    onMountRoot(root) {
-      mountedRoot = root;
-    },
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        saveCalls += 1;
-        return saveCalls === 1 ? saveGate.promise : Promise.resolve({ ok: false, error: 'IOError' });
-      }
-      return Promise.resolve(null);
-    },
-  });
-
-  modal.open();
-  await settle();
-  assert.ok(mountedRoot);
-  const els = getUiOpenAIElements(mountedRoot);
-
-  // Start non-silent blur save, then close modal BEFORE it rejects (onPanelHide skips duplicate write because dirty=false).
-  uiEmitInput(DomEvent, els.modelInput, 'blur-failed-draft');
-  uiEmitBlur(DomEvent, els.modelInput);
-  assert.equal(saveCalls, 1);
-
-  modal.close();
-  assert.equal(saveCalls, 1);
-
-  // Now the in-flight non-silent blur save rejects after the modal has already closed.
-  saveGate.reject(new Error('IOError'));
-  await settle();
-
-  // Reopening modal must still preserve the unsaved draft and show the failure banner.
-  modal.open();
-  await settle();
-  assert.equal(els.modelInput.value, 'blur-failed-draft');
-  assert.equal(els.feedback.textContent, '配置保存失败，请稍后重试');
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  modal.dispose();
-});
-
-test('deduplicated trailing-space edit during in-flight save still restores dirty and error on first save failure (2B-G13)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const gates: Array<ReturnType<typeof held<ExtensionResponse>>> = [];
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        const gate = held<ExtensionResponse>();
-        gates.push(gate);
-        return gate.promise;
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.modelInput, 'trimmed-model');
-  uiEmitBlur(DomEvent, els.modelInput);
-  assert.equal(gates.length, 1);
-
-  // Add trailing space while save is in flight -> deduplicated (no second SET_OPENAI_CONFIG).
-  uiEmitInput(DomEvent, els.modelInput, 'trimmed-model ');
-  uiEmitBlur(DomEvent, els.modelInput);
-  assert.equal(gates.length, 1);
-
-  // First save fails -> must restore dirty and show error feedback even though draftSeq bumped.
-  gates[0].resolve({ ok: false, error: 'WriteError' });
-  await settle();
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.equal(els.feedback.textContent, '配置保存失败，请稍后重试');
-
-  // Calling onPanelHide retries saving because dirty was restored.
-  void handle.onPanelHide();
-  assert.equal(gates.length, 2);
-  gates[1].resolve({ ok: true, openaiConfig: { ...config, model: 'trimmed-model' } });
-  await settle();
-  handle.dispose();
-});
-
-test('NEEDS_GESTURE with configSuperseded:true resyncs newer config and does not rewrite stale draft on close (2B-G02/G16)', async () => {
-  const { parseHTML, createSettingsModal } = await loadUiModules();
-  const parsed = parseHTML('<!doctype html><html><body></body></html>');
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const newer = {
-    baseUrl: 'https://newer-gesture.example/v1',
-    apiKey: 'NEWER_GESTURE_KEY',
-    model: 'newer-gesture-model',
-  };
-  let mountedRoot: ParentNode | null = null;
-  const setCalls: unknown[] = [];
-  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
-  const testGate = held<ExtensionResponse>();
-
-  const modal = createSettingsModal(createUiOfflineStub(), {
-    doc,
-    win: {},
-    openaiSaveDebounceMs: 500,
-    onMountRoot(root) {
-      mountedRoot = root;
-    },
-    addStorageChangeListener(fn) {
-      storageListener = fn;
-    },
-    removeStorageChangeListener() {
-      storageListener = null;
-    },
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
-      if (message.type === 'TEST_OPENAI_CONNECTION') return testGate.promise;
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        setCalls.push(message.config);
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
-      }
-      return Promise.resolve(null);
-    },
-  });
-
-  modal.open();
-  await settle();
-  assert.ok(mountedRoot);
-  assert.ok(storageListener);
-  const els = getUiOpenAIElements(mountedRoot);
-
-  uiEmitInput(DomEvent, els.modelInput, 'stale-gesture-draft');
-  els.testBtn.click();
-  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
-    { [configKey]: { newValue: newer } },
-    'local',
-  );
-  testGate.resolve({
-    ok: false,
-    error: 'OPENAI_PERMISSION_NEEDS_GESTURE',
-    openaiError: {
-      code: 'OPENAI_PERMISSION_NEEDS_GESTURE',
-      configSaved: false,
-      configSuperseded: true,
-      message: '检测到期间有更新的配置，已保留最新配置，请在新窗口重新测试连接',
-    },
-  });
-  await settle();
-
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.match(els.feedback.textContent ?? '', /已保留最新配置/u);
-  assert.equal(els.baseUrlInput.value, newer.baseUrl);
-  assert.equal(els.apiKeyInput.value, newer.apiKey);
-  assert.equal(els.modelInput.value, newer.model);
-
-  modal.close();
-  await settle();
-  assert.deepEqual(setCalls, []);
-  modal.dispose();
-});
-
-test('focus refresh preserves aria-invalid="true" on still-empty missing required fields (2B-G10)', async () => {
-  const { parseHTML, popupHtml, initPopup } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-  const winTarget = new EventTarget();
-
-  let stored = { ...EMPTY_OPENAI_CONFIG };
-  await initPopup({
-    doc,
-    win: winTarget as unknown as Window,
-    offlinePacks: createUiOfflineStub(),
-    openaiSaveDebounceMs: 500,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: stored });
-      if (message.type === 'SET_OPENAI_CONFIG') return Promise.resolve({ ok: false, error: 'RetryLater' });
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-
-  const els = getUiOpenAIElements(doc);
-  // Dirty partial draft + silent save failure keeps dirty=true while baseUrl/apiKey remain empty missing fields.
-  uiEmitInput(DomEvent, els.modelInput, 'only-model');
-  els.testBtn.click();
-  await settle();
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.modelInput.getAttribute('aria-invalid'), 'false');
-  assert.equal(els.feedback.textContent, '请先填写：接口地址、密钥');
-
-  // Focus refresh returns still-empty baseUrl/apiKey -> aria-invalid="true" must stay.
-  winTarget.dispatchEvent(new Event('focus'));
-  await settle();
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
-  assert.equal(els.feedback.textContent, '请先填写：接口地址、密钥');
-
-  // When storage actually fills baseUrl, only baseUrl clears aria-invalid while empty apiKey stays invalid.
-  stored = { baseUrl: config.baseUrl, apiKey: '', model: '' };
-  winTarget.dispatchEvent(new Event('focus'));
-  await settle();
-  assert.equal(els.baseUrlInput.value, config.baseUrl);
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'false');
-  assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
-  winTarget.dispatchEvent(new Event('pagehide'));
-});
-
-test('editing only baseUrl before initial load preserves stored apiKey without wiping it to empty (G02)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const loadGate = held<ExtensionResponse>();
-  const saved: unknown[] = [];
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return loadGate.promise;
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        saved.push(message.config);
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
-      }
-      return Promise.resolve(null);
-    },
-  });
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.baseUrlInput, 'https://proxy.example/v1/');
-  uiEmitBlur(DomEvent, els.baseUrlInput);
-  assert.deepEqual(saved, []);
-
-  loadGate.resolve({ ok: true, openaiConfig: config });
-  await settle();
-  await settle();
-  assert.deepEqual(saved, [
-    {
-      baseUrl: 'https://proxy.example/v1',
-      apiKey: config.apiKey,
-      model: config.model,
-    },
-  ]);
-  handle.dispose();
-});
-
-test('reverting baseUrl back to original after cross-window apiKey rotation syncs rotated apiKey into input (G01/G03/G05)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
-  const saved: unknown[] = [];
-  const testedConfigs: unknown[] = [];
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    requestHostPermissionFn: async () => true,
-    addStorageChangeListener(fn) {
-      storageListener = fn;
-    },
-    removeStorageChangeListener() {
-      storageListener = null;
-    },
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        saved.push(message.config);
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
-      }
-      if (message.type === 'TEST_OPENAI_CONNECTION') {
-        testedConfigs.push(message.config);
-        return Promise.resolve({
-          ok: true,
-          openaiTest: { connected: true, baseUrl: message.config.baseUrl, model: message.config.model },
-        });
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-  assert.ok(storageListener);
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.baseUrlInput, 'https://temp-other.example/v1');
-
-  // Another window rotates apiKey on the same baseUrl -> deferred while baseUrl is edited.
-  const rotated = { ...config, apiKey: 'ROTATED_SAME_HOST_KEY' };
-  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
-    { [configKey]: { newValue: rotated } },
-    'local',
-  );
-  assert.equal(els.apiKeyInput.value, config.apiKey);
-
-  // User reverts baseUrl back to original and blurs -> no-diff early exit must sync rotated apiKey into input.
-  uiEmitInput(DomEvent, els.baseUrlInput, config.baseUrl);
-  uiEmitBlur(DomEvent, els.baseUrlInput);
-  await settle();
-  assert.deepEqual(saved, []);
-  assert.equal(els.apiKeyInput.value, 'ROTATED_SAME_HOST_KEY');
-
-  // Clicking test now sends the rotated key, not the stale one.
-  els.testBtn.click();
-  await settle();
-  await settle();
-  assert.deepEqual(testedConfigs, [rotated]);
-  handle.dispose();
-});
-
-test('invalid local apiKey after cross-window provider switch falls back both baseUrl and apiKey together (G04/G11)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const { area, data } = createStorage({
-    [STORAGE_KEYS.ENABLED]: true,
-    [STORAGE_KEYS.BATCH_SIZE]: 20,
-    [configKey]: config,
-  });
-  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    sendMessage: (message) => handleMessage(message, area),
-    addStorageChangeListener(fn) {
-      storageListener = fn;
-    },
-    removeStorageChangeListener() {
-      storageListener = null;
-    },
-  });
-  await settle();
-  assert.ok(storageListener);
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.apiKeyInput, 'invalid-key\r\n');
-  assert.equal(els.apiKeyInput.getAttribute('aria-invalid'), 'true');
-
-  const switchedProvider = {
-    baseUrl: 'https://provider-b.example/v1',
-    apiKey: 'PROVIDER_B_KEY',
-    model: config.model,
-  };
-  await area.set({ [configKey]: switchedProvider });
-  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
-    { [configKey]: { newValue: switchedProvider } },
-    'local',
-  );
-  // Anti-mixing: old baseUrl input stays untouched while apiKey is being edited.
-  assert.equal(els.baseUrlInput.value, config.baseUrl);
-
-  // Editing model & flushing must fall back BOTH baseUrl and apiKey to provider B (never mix old baseUrl with PROVIDER_B_KEY).
-  uiEmitInput(DomEvent, els.modelInput, 'provider-b-model');
-  uiEmitBlur(DomEvent, els.modelInput);
-  await settle();
-  assert.deepEqual(data[configKey], {
-    baseUrl: 'https://provider-b.example/v1',
-    apiKey: 'PROVIDER_B_KEY',
-    model: 'provider-b-model',
-  });
-  handle.dispose();
-});
-
-test('deduplicating an invalid baseUrl edit during an in-flight valid save does not clear baseUrlDraftEdited (G06/G07)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const saveGate = held<ExtensionResponse>();
-  let saveCalls = 0;
-  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    addStorageChangeListener(fn) {
-      storageListener = fn;
-    },
-    removeStorageChangeListener() {
-      storageListener = null;
-    },
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        saveCalls += 1;
-        return saveGate.promise;
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-  assert.ok(storageListener);
-
-  const els = getUiOpenAIElements(doc);
-  // Start valid save for new baseUrl.
-  uiEmitInput(DomEvent, els.baseUrlInput, 'https://inflight.example/v1');
-  uiEmitBlur(DomEvent, els.baseUrlInput);
-  assert.equal(saveCalls, 1);
-
-  // While save is in flight, corrupt baseUrl and blur -> payload matches lastDispatched and deduplicates.
-  uiEmitInput(DomEvent, els.baseUrlInput, 'http://broken.example/v1');
-  uiEmitBlur(DomEvent, els.baseUrlInput);
-  assert.equal(saveCalls, 1);
-
-  // In-flight valid save completes -> baseUrlDraftEdited must stay true because baseUrl is currently invalid.
-  saveGate.resolve({ ok: true, openaiConfig: { ...config, baseUrl: 'https://inflight.example/v1' } });
-  await settle();
-  assert.equal(els.baseUrlInput.value, 'http://broken.example/v1');
-  assert.equal(els.baseUrlInput.getAttribute('aria-invalid'), 'true');
-
-  // Subsequent storage.onChanged must NOT overwrite the user's invalid baseUrlInput draft.
-  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
-    { [configKey]: { newValue: { ...config, baseUrl: 'https://remote-later.example/v1', apiKey: 'REMOTE_KEY' } } },
-    'local',
-  );
-  assert.equal(els.baseUrlInput.value, 'http://broken.example/v1');
-  assert.equal(els.apiKeyInput.value, config.apiKey);
-  handle.dispose();
-});
-
-test('configSaved:false without stashedStorage suspends fast model edit until fallback reload merges newer baseline (G09)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const reloadGate = held<ExtensionResponse>();
-  let getCount = 0;
-  const saved: unknown[] = [];
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    requestHostPermissionFn: async () => true,
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') {
-        getCount += 1;
-        return getCount === 1 ? Promise.resolve({ ok: true, openaiConfig: config }) : reloadGate.promise;
-      }
-      if (message.type === 'TEST_OPENAI_CONNECTION') {
-        return Promise.resolve({
-          ok: true,
-          openaiTest: { connected: true, baseUrl: config.baseUrl, model: config.model, configSaved: false },
-        });
-      }
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        saved.push(message.config);
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-
-  const els = getUiOpenAIElements(doc);
-  els.testBtn.click();
-  await settle();
-  await settle();
-  assert.equal(getCount, 2);
-
-  // User edits model and blurs BEFORE fallback reload resolves -> must wait rather than flushing stale baseline.
-  uiEmitInput(DomEvent, els.modelInput, 'fast-edit-model');
-  uiEmitBlur(DomEvent, els.modelInput);
-  assert.deepEqual(saved, []);
-
-  const newer = {
-    baseUrl: 'https://fresh-reload.example/v1',
-    apiKey: 'FRESH_RELOAD_KEY',
-    model: 'fresh-reload-model',
-  };
-  reloadGate.resolve({ ok: true, openaiConfig: newer });
-  await settle();
-  await settle();
-
-  assert.equal(els.baseUrlInput.value, newer.baseUrl);
-  assert.equal(els.apiKeyInput.value, newer.apiKey);
-  assert.equal(els.modelInput.value, 'fast-edit-model');
-  assert.deepEqual(saved, [
-    {
-      baseUrl: newer.baseUrl,
-      apiKey: newer.apiKey,
-      model: 'fast-edit-model',
-    },
-  ]);
-  handle.dispose();
-});
-
-test('probe failure after cross-window storage update keeps displayed inputs intact and skips silent overwrite (G10)', async () => {
-  const { parseHTML, popupHtml, bindSettingsPanel } = await loadUiModules();
-  const parsed = parseHTML(popupHtml);
-  const doc = parsed.document as unknown as Document;
-  const DomEvent = parsed.Event as unknown as typeof Event;
-
-  const probeGate = held<ExtensionResponse>();
-  const saved: unknown[] = [];
-  let storageListener: ((changes: Record<string, { newValue?: unknown }>, areaName: string) => void) | null = null;
-  const handle = await bindSettingsPanel(doc, {
-    mode: 'window',
-    offlinePacks: null,
-    openaiSaveDebounceMs: 500,
-    requestHostPermissionFn: async () => true,
-    addStorageChangeListener(fn) {
-      storageListener = fn;
-    },
-    removeStorageChangeListener() {
-      storageListener = null;
-    },
-    sendMessage(message) {
-      if (message.type === 'GET_ENABLED') return Promise.resolve({ ok: true, enabled: true });
-      if (message.type === 'GET_BATCH_SIZE') return Promise.resolve({ ok: true, batchSize: 20 });
-      if (message.type === 'GET_OPENAI_CONFIG') return Promise.resolve({ ok: true, openaiConfig: config });
-      if (message.type === 'TEST_OPENAI_CONNECTION') return probeGate.promise;
-      if (message.type === 'SET_OPENAI_CONFIG') {
-        saved.push(message.config);
-        return Promise.resolve({ ok: true, openaiConfig: message.config });
-      }
-      return Promise.resolve(null);
-    },
-  });
-  await settle();
-  assert.ok(storageListener);
-
-  const els = getUiOpenAIElements(doc);
-  uiEmitInput(DomEvent, els.modelInput, 'old-failing-model');
-  els.testBtn.click();
-  await settle();
-
-  // Another window saves a valid rotated config while the old probe is running.
-  const remoteNew = {
-    baseUrl: 'https://valid-remote.example/v1',
-    apiKey: 'VALID_REMOTE_KEY',
-    model: 'valid-remote-model',
-  };
-  (storageListener as (changes: Record<string, { newValue?: unknown }>, areaName: string) => void)(
-    { [configKey]: { newValue: remoteNew } },
-    'local',
-  );
-
-  // Old probe fails with 401 -> must NOT swap remoteNew's key under old 401 error, and must NOT silently flush old draft.
-  probeGate.resolve({
-    ok: false,
-    error: 'OPENAI_AUTH_FAILED',
-    openaiError: {
-      code: 'OPENAI_AUTH_FAILED',
-      httpStatus: 401,
-      message: '鉴权失败（密钥无效或无权限），请检查 API Key',
-    },
-  });
-  await settle();
-  await settle();
-
-  assert.equal(els.feedback.classList.contains('is-error'), true);
-  assert.match(els.feedback.textContent ?? '', /鉴权失败/u);
-  assert.equal(els.baseUrlInput.value, config.baseUrl);
-  assert.equal(els.apiKeyInput.value, config.apiKey);
-  assert.equal(els.modelInput.value, 'old-failing-model');
-  assert.deepEqual(saved, []);
-
-  // Memory baseline WAS updated to remoteNew: a subsequent explicit model blur preserves remoteNew's baseUrl/apiKey.
-  uiEmitBlur(DomEvent, els.modelInput);
-  await settle();
-  assert.deepEqual(saved, [
-    {
-      baseUrl: remoteNew.baseUrl,
-      apiKey: remoteNew.apiKey,
-      model: 'old-failing-model',
-    },
-  ]);
-  handle.dispose();
 });

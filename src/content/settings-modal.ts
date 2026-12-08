@@ -1,19 +1,23 @@
 import { resetApiKeyVisibilityElements } from '../popup/openai-section.ts';
 import { SETTINGS_PANEL_CSS } from '../popup/panel-styles.ts';
 import { bindSettingsPanel, buildSettingsPanelElement } from '../popup/panel-ui.ts';
-import type { SettingsPanelDeps, SettingsPanelHandle } from '../popup/panel-ui.ts';
+import type { MediaQueryListLike, PanelWindowLike, SettingsPanelDeps, SettingsPanelHandle } from '../popup/panel-ui.ts';
 import type { OfflinePackController } from '../shared/offline-languages.ts';
+import { DEFAULT_PANEL_THEME } from '../shared/storage.ts';
+import type { PanelTheme } from '../shared/storage.ts';
 import type { SettingsModalController } from './index.ts';
 
 export const SETTINGS_HOST_ID = 'xat-settings-host';
 
 export type SettingsModalWindowLike = {
   readonly HTMLDialogElement?: { readonly prototype: object };
-  getComputedStyle?: (element: Element) => { readonly backgroundColor?: string };
-  matchMedia?: (query: string) => { readonly matches: boolean };
+  getComputedStyle?: (element: Element) => { readonly backgroundColor?: string; readonly paddingLeft?: string };
+  matchMedia?: (query: string) => MediaQueryListLike;
+  addEventListener?: (type: string, listener: EventListener) => void;
+  removeEventListener?: (type: string, listener: EventListener) => void;
 };
 
-export interface SettingsModalDeps extends Omit<SettingsPanelDeps, 'mode' | 'offlinePacks'> {
+export interface SettingsModalDeps extends Omit<SettingsPanelDeps, 'mode' | 'offlinePacks' | 'win' | 'resolveSystemTheme' | 'onThemeChange'> {
   doc?: Document;
   win?: SettingsModalWindowLike | null;
   onMountRoot?: (root: ParentNode) => void;
@@ -124,12 +128,19 @@ export function createSettingsModal(
   let panelHandle: SettingsPanelHandle | null = null;
   let backdropClickHandler: ((event: Event) => void) | null = null;
   let dialogCloseHandler: (() => void) | null = null;
+  let currentTheme: PanelTheme = DEFAULT_PANEL_THEME;
   let hiddenHandled = false;
   let pendingHide = false;
   let pendingRefresh = false;
   let disposed = false;
 
   const getDoc = (): Document => deps?.doc ?? document;
+
+  // Apply theme strictly onto the closed Shadow DOM <dialog>, never mutating host document or <meta name="color-scheme">.
+  const applyDialogTheme = (targetDialog: HTMLDialogElement, doc: Document, win: SettingsModalWindowLike | null): void => {
+    const resolved = currentTheme === 'system' ? detectTheme(doc, win) : currentTheme;
+    targetDialog.setAttribute('data-theme', resolved);
+  };
 
   const handleDialogClosed = (): void => {
     if (hiddenHandled) {
@@ -240,16 +251,26 @@ export function createSettingsModal(
 
     void bindSettingsPanel(panel, {
       mode: 'modal',
+      win: win as PanelWindowLike | null,
       offlinePacks,
       sendMessage: deps?.sendMessage,
       readEnabledFn: deps?.readEnabledFn,
       writeEnabledFn: deps?.writeEnabledFn,
       readBatchSizeFn: deps?.readBatchSizeFn,
       writeBatchSizeFn: deps?.writeBatchSizeFn,
-      readOpenAIConfigFn: deps?.readOpenAIConfigFn,
-      writeOpenAIConfigFn: deps?.writeOpenAIConfigFn,
+      readPanelThemeFn: deps?.readPanelThemeFn,
+      writePanelThemeFn: deps?.writePanelThemeFn,
+      resolveSystemTheme: () => detectTheme(getDoc(), resolveWindow(getDoc(), deps?.win)),
+      onThemeChange: (nextTheme) => {
+        currentTheme = nextTheme;
+        if (!disposed && dialog === nextDialog) {
+          applyDialogTheme(nextDialog, getDoc(), resolveWindow(getDoc(), deps?.win));
+        }
+      },
+      readOpenAIModelsStoreFn: deps?.readOpenAIModelsStoreFn,
+      writeOpenAIModelsStoreFn: deps?.writeOpenAIModelsStoreFn,
       requestHostPermissionFn: deps?.requestHostPermissionFn,
-      openaiSaveDebounceMs: deps?.openaiSaveDebounceMs,
+      generateProfileId: deps?.generateProfileId,
       addStorageChangeListener: deps?.addStorageChangeListener,
       removeStorageChangeListener: deps?.removeStorageChangeListener,
       scheduleFrame: deps?.scheduleFrame,
@@ -292,7 +313,7 @@ export function createSettingsModal(
     }
     hiddenHandled = false;
     pendingHide = false;
-    dialog.setAttribute('data-theme', detectTheme(doc, win));
+    applyDialogTheme(dialog, doc, win);
     if (!isDialogOpen(dialog)) {
       showDialog(dialog);
     }
@@ -341,6 +362,7 @@ export function createSettingsModal(
     shadowRoot = null;
     dialog = null;
     panelElement = null;
+    currentTheme = DEFAULT_PANEL_THEME;
     hiddenHandled = false;
   };
 

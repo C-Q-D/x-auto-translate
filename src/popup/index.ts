@@ -1,11 +1,17 @@
 import { createChromeOfflineAdapter } from '../content/chrome-offline-adapter.ts';
 import { getDefaultTranslatorCtor } from '../shared/offline-languages.ts';
 import type { OfflinePackController } from '../shared/offline-languages.ts';
-import type { OpenAIConfig } from '../shared/openai-config.ts';
+import type { OpenAIModelsStore } from '../shared/openai-config.ts';
+import type { PanelTheme } from '../shared/storage.ts';
 import { resetApiKeyVisibilityElements } from './openai-section.ts';
-import type { RequestHostPermissionFn, WriteOpenAIConfigFn } from './openai-section.ts';
+import type { RequestHostPermissionFn, WriteOpenAIModelsStoreFn } from './openai-section.ts';
 import { bindSettingsPanel } from './panel-ui.ts';
-import type { PanelStorageChangeListener, SendMessageFn, SettingsPanelHandle } from './panel-ui.ts';
+import type {
+  PanelStorageChangeListener,
+  PanelWindowLike,
+  SendMessageFn,
+  SettingsPanelHandle,
+} from './panel-ui.ts';
 
 export interface PopupDeps {
   doc?: Document;
@@ -15,13 +21,16 @@ export interface PopupDeps {
   writeEnabledFn?: (enabled: boolean) => Promise<void>;
   readBatchSizeFn?: () => Promise<number>;
   writeBatchSizeFn?: (batchSize: number) => Promise<void>;
-  readOpenAIConfigFn?: () => Promise<OpenAIConfig>;
-  writeOpenAIConfigFn?: WriteOpenAIConfigFn;
+  readPanelThemeFn?: () => Promise<PanelTheme>;
+  writePanelThemeFn?: (theme: PanelTheme) => Promise<void>;
+  readOpenAIModelsStoreFn?: () => Promise<OpenAIModelsStore>;
+  writeOpenAIModelsStoreFn?: WriteOpenAIModelsStoreFn;
   requestHostPermissionFn?: RequestHostPermissionFn;
-  openaiSaveDebounceMs?: number;
+  generateProfileId?: () => string;
   offlinePacks?: OfflinePackController;
   addStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
   removeStorageChangeListener?: (listener: PanelStorageChangeListener) => void;
+  scheduleFrame?: (callback: () => void) => void;
 }
 
 export async function initPopup(deps?: PopupDeps): Promise<void> {
@@ -67,18 +76,22 @@ export async function initPopup(deps?: PopupDeps): Promise<void> {
   try {
     handle = await bindSettingsPanel(doc, {
       mode: 'window',
+      win: (win ?? null) as PanelWindowLike | null,
       sendMessage: deps?.sendMessage,
       readEnabledFn: deps?.readEnabledFn,
       writeEnabledFn: deps?.writeEnabledFn,
       readBatchSizeFn: deps?.readBatchSizeFn,
       writeBatchSizeFn: deps?.writeBatchSizeFn,
-      readOpenAIConfigFn: deps?.readOpenAIConfigFn,
-      writeOpenAIConfigFn: deps?.writeOpenAIConfigFn,
+      readPanelThemeFn: deps?.readPanelThemeFn,
+      writePanelThemeFn: deps?.writePanelThemeFn,
+      readOpenAIModelsStoreFn: deps?.readOpenAIModelsStoreFn,
+      writeOpenAIModelsStoreFn: deps?.writeOpenAIModelsStoreFn,
       requestHostPermissionFn: deps?.requestHostPermissionFn,
-      openaiSaveDebounceMs: deps?.openaiSaveDebounceMs,
+      generateProfileId: deps?.generateProfileId,
       offlinePacks,
       addStorageChangeListener: deps?.addStorageChangeListener,
       removeStorageChangeListener: deps?.removeStorageChangeListener,
+      scheduleFrame: deps?.scheduleFrame,
     });
     if (cleanedUp) {
       void handle.onPanelHide();

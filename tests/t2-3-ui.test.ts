@@ -132,9 +132,8 @@ function createMockOfflineController(overrides: Partial<OfflinePackController> =
 test('popup.css stays byte-identical to SETTINGS_PANEL_CSS and meets Lumno / security source guards', () => {
   assert.equal(popupCss.replace(/\r\n/g, '\n').trim(), SETTINGS_PANEL_CSS.replace(/\r\n/g, '\n').trim());
 
-  const sanitizedPopupHtml = popupHtml.replace('placeholder="https://api.openai.com/v1"', '');
   const strictNoHttpFiles = [
-    ['popup.html', sanitizedPopupHtml],
+    ['popup.html', popupHtml],
     ['popup.css', popupCss],
     ['panel-styles.ts', panelStylesSource],
     ['index.ts', popupIndexSource],
@@ -175,7 +174,11 @@ test('popup.css stays byte-identical to SETTINGS_PANEL_CSS and meets Lumno / sec
   assert.equal(forbiddenPattern.test(popupHtml), false);
   assert.equal(forbiddenPattern.test(panelUiSource), false);
   assert.equal(forbiddenPattern.test(openaiSectionSource), false);
-  assert.equal(/保存/.test(popupHtml), false);
+  assert.equal(/保存/.test(popupHtml.replace('仅保存在本机', '')), false);
+  assert.match(openaiSectionSource, /保存模型/);
+  assert.equal(/<script(?![^>]*\bsrc="\.\/index\.js")/i.test(popupHtml), false, 'popup.html must not contain inline scripts');
+  assert.equal(/light-dark\s*\(/i.test(SETTINGS_PANEL_CSS), false, 'CSS must not use light-dark()');
+  assert.equal(/:root:has\s*\(/i.test(SETTINGS_PANEL_CSS), false, 'CSS must not use :root:has()');
 
   assert.match(SETTINGS_PANEL_CSS, /appearance:\s*base-select/);
   assert.match(SETTINGS_PANEL_CSS, /select\.offline-select::picker\(select\)/);
@@ -190,7 +193,7 @@ test('popup.css stays byte-identical to SETTINGS_PANEL_CSS and meets Lumno / sec
   assert.match(SETTINGS_PANEL_CSS, /padding:\s*5px/);
   assert.match(
     SETTINGS_PANEL_CSS,
-    /\.number-input\.is-invalid:focus-visible[^{]*,\s*\.number-input\[aria-invalid="true"\]:focus-visible[^{]*\{\s*outline:\s*1\.5px solid var\(--lumno-color-error\);\s*outline-offset:\s*1px;\s*\}/,
+    /\.stepper-input\.is-invalid:focus-visible[^{]*,\s*\.stepper-input\[aria-invalid="true"\]:focus-visible[^{]*\{\s*outline:\s*1\.5px solid var\(--lumno-color-error\);\s*outline-offset:\s*1px;\s*\}/,
   );
 
   assert.match(settingsModalSource, /setAttribute\('closedby',\s*'any'\)/);
@@ -294,7 +297,7 @@ test('createSettingsModal mounts lazily on documentElement, supports backdrop li
   const childClick = new DomEvent('click', { bubbles: true }) as unknown as MouseEvent;
   Object.defineProperty(childClick, 'clientX', { value: 5 });
   Object.defineProperty(childClick, 'clientY', { value: 5 });
-  findEl(root, '.popup-title').dispatchEvent(childClick);
+  findEl(root, '#xat-panel-title').dispatchEvent(childClick);
   assert.equal(modal.isOpen(), true);
 
   const outsideClick = new DomEvent('click', { bubbles: true }) as unknown as MouseEvent;
@@ -517,12 +520,12 @@ test('panel supports all 7 preset languages, stale availability guard, sync star
   // Slow getAvailability MUST NOT block toggle or batchInput from enabling.
   const toggle = findEl<HTMLInputElement>(panel, '#master-toggle');
   const batchInput = findEl<HTMLInputElement>(panel, '#batch-size-input');
-  const switchSlider = findEl(panel, '.switch-slider');
+  const switchTrack = findEl(panel, '.switch-track');
   assert.equal(toggle.disabled, false);
   assert.equal(batchInput.disabled, false);
-  assert.equal(switchSlider.classList.contains('is-initializing'), true);
+  assert.equal(switchTrack.classList.contains('is-initializing'), true);
   for (const frame of frames) frame();
-  assert.equal(switchSlider.classList.contains('is-initializing'), false);
+  assert.equal(switchTrack.classList.contains('is-initializing'), false);
 
   const badge = findEl(panel, '#offline-pack-status');
   const btn = findEl<HTMLButtonElement>(panel, '#offline-download-btn');
