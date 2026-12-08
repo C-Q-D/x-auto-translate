@@ -198,12 +198,35 @@ export function mountArticleControlBar(
     setButtonDisabled(freeBtn, isLoading);
     setButtonDisabled(llmBtn, isLoading);
 
-    if (statusRow !== null) {
-      statusRow.remove();
-      statusRow = null;
+    if (state.status.kind === 'idle') {
+      if (statusRow !== null) {
+        statusRow.remove();
+        statusRow = null;
+      }
+      return;
     }
 
-    if (state.status.kind === 'idle') return;
+    const messageText = state.status.kind === 'loading'
+      ? `${state.status.tier === 'free' ? '免费翻译中' : '大模型翻译中'} ${state.status.current}/${state.status.total}…`
+      : state.status.message;
+    const retryAttr = state.status.kind === 'error'
+      ? (state.status.tier === 'free' ? ATTR_FREE_RETRY : ATTR_LLM_RETRY)
+      : null;
+
+    if (
+      statusRow !== null
+      && statusRow.parentElement === bar
+      && statusRow.getAttribute(ATTR_STATUS) === state.status.kind
+      && (retryAttr === null || statusRow.querySelector(`[${retryAttr}="true"]`) !== null)
+    ) {
+      const existingMessage = statusRow.querySelector<HTMLElement>(`[${ATTR_MESSAGE}="true"]`);
+      if (existingMessage !== null) {
+        if (existingMessage.textContent !== messageText) {
+          existingMessage.textContent = messageText;
+        }
+        return;
+      }
+    }
 
     const row = doc.createElement('div');
     row.setAttribute(ATTR_STATUS, state.status.kind);
@@ -218,29 +241,28 @@ export function mountArticleControlBar(
 
     const messageEl = doc.createElement('span');
     messageEl.setAttribute(ATTR_MESSAGE, 'true');
+    messageEl.textContent = messageText;
 
-    if (state.status.kind === 'loading') {
+    if (state.status.kind === 'loading' || state.status.kind === 'hint') {
       row.style.color = SECONDARY_COLOR;
       messageEl.style.color = SECONDARY_COLOR;
-      const prefix = state.status.tier === 'free' ? '免费翻译中' : '大模型翻译中';
-      messageEl.textContent = `${prefix} ${state.status.current}/${state.status.total}…`;
-      row.appendChild(messageEl);
-    } else if (state.status.kind === 'hint') {
-      row.style.color = SECONDARY_COLOR;
-      messageEl.style.color = SECONDARY_COLOR;
-      messageEl.textContent = state.status.message;
       row.appendChild(messageEl);
     } else {
       row.style.color = ERROR_COLOR;
       messageEl.style.color = ERROR_COLOR;
-      messageEl.textContent = state.status.message;
-      const retryAttr = state.status.tier === 'free' ? ATTR_FREE_RETRY : ATTR_LLM_RETRY;
       const onRetry = state.status.tier === 'free' ? callbacks.onFreeRetry : callbacks.onLlmRetry;
-      const retryBtn = createInlineActionButton(doc, '重试', retryAttr, onRetry);
+      const retryBtn = createInlineActionButton(doc, '重试', retryAttr!, onRetry);
       row.append(messageEl, retryBtn);
     }
 
-    bar.appendChild(row);
+    if (statusRow !== null && statusRow.parentElement === bar) {
+      statusRow.replaceWith(row);
+    } else {
+      if (statusRow !== null) {
+        statusRow.remove();
+      }
+      bar.appendChild(row);
+    }
     statusRow = row;
   }
 
@@ -294,12 +316,15 @@ export function applyArticleTranslations(
       bodyEl.style.fontWeight = 'bold';
     }
 
-    const blockTag = target.blockEl.localName.toLowerCase();
+    const blockTag = (target.blockEl.localName || 'div').toLowerCase();
     let mountEl: HTMLElement;
-    if (target.mountMode === 'sibling' && SIBLING_WRAPPER_TAGS.has(blockTag)) {
+    if (target.mountMode === 'sibling' && (SIBLING_WRAPPER_TAGS.has(blockTag) || target.isTitle)) {
       const wrapper = doc.createElement(blockTag);
       if (target.blockEl.className) {
         wrapper.className = target.blockEl.className;
+      }
+      if (target.isTitle && target.blockEl.style.color) {
+        wrapper.style.color = target.blockEl.style.color;
       }
       wrapper.appendChild(bodyEl);
       mountEl = wrapper;

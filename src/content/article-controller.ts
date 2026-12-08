@@ -81,7 +81,6 @@ function isRelativeArticlePath(href: string): boolean {
 
 export function resolveArticleId(readView: Element, richView: Element, routeKey: string, doc: Document): string | null {
   const host = hostTweetOf(readView);
-  let domArticleId: string | undefined;
   let analyticsId: string | undefined;
   let timeId: string | undefined;
   for (const scope of host ? [readView, host] : [readView]) {
@@ -93,12 +92,13 @@ export function resolveArticleId(readView: Element, richView: Element, routeKey:
           isInsideQuoteOrCardWithin(scope, anchor) || hasAncestorWithin(anchor, scope, (el) => el.matches(SIMPLE_TWEET))) continue;
       const href = anchor.getAttribute('href') ?? '';
       if (!isRelativeArticlePath(href)) continue;
-      domArticleId ??= href.match(/^\/[^/?#]+\/article\/(\d+)(?:\/|[?#]|$)/)?.[1];
+      const domArticleId = href.match(/^\/[^/?#]+\/article\/(\d+)(?:\/|[?#]|$)/)?.[1];
+      if (domArticleId) return domArticleId;
       analyticsId ??= href.match(/^\/[^/?#]+\/status\/(\d+)\/analytics(?:[?#]|$)/)?.[1];
       if (anchor.querySelector('time')) timeId ??= href.match(/^\/[^/?#]+\/status\/(\d+)(?:\/|[?#]|$)/)?.[1];
     }
   }
-  const domId = domArticleId ?? analyticsId ?? timeId;
+  const domId = analyticsId ?? timeId;
   if (domId) return domId;
 
   const pathname = extractPathnameFromRouteKey(routeKey);
@@ -255,6 +255,7 @@ interface ActiveArticle extends ArticleBarViewState {
   cacheId: string;
   bar: ArticleControlBarHandle;
   inFlight: InFlight | null;
+  cacheLookupState: 'pending' | 'done' | 'interrupted';
   needsOfflinePrewarm: boolean;
   lastMissingOfflineLang?: string;
 }
@@ -294,6 +295,8 @@ export function createArticleController(deps: ArticleControllerDeps) {
   let active: ActiveArticle | null = null;
   let sessionGeneration = 0;
   let currentRouteKey = '/';
+  let lastSyncedRouteKey: string | null = null;
+  let skippedReadView: HTMLElement | null = null;
 
   function setStatus(entry: ActiveArticle, status: ArticleBarStatus): void {
     entry.status = status;
@@ -329,6 +332,7 @@ export function createArticleController(deps: ArticleControllerDeps) {
   }
 
   async function showCachedArticle(entry: ActiveArticle, gen: number): Promise<void> {
+    entry.cacheLookupState = 'pending';
     try {
       const hit = await persistentCache?.getArticle?.(entry.cacheId, entry.doc.source);
       if (!isCurrent(entry, gen) || !hit || entry.inFlight || entry.renderedTier || entry.status.kind !== 'idle' ||
@@ -344,6 +348,15 @@ export function createArticleController(deps: ArticleControllerDeps) {
       showTranslations(entry, hit.tier, hit.blocks);
     } catch (error) {
       warnCache(entry, 'cache_read', error);
+    } finally {
+      if (active === entry && gen === sessionGeneration) entry.cacheLookupState = 'done';
+    }
+  }
+
+  function resumeInterruptedCacheLookup(entry: ActiveArticle): void {
+    if (entry.cacheLookupState === 'interrupted' && entry.renderedTier === null &&
+        entry.inFlight === null && entry.status.kind === 'idle') {
+      void showCachedArticle(entry, sessionGeneration);
     }
   }
 
@@ -455,16 +468,18 @@ export function createArticleController(deps: ArticleControllerDeps) {
         run.activeRequestId = null;
       }
       if (!isRunCurrent(entry, run)) return;
-      if (!response) {
-        setStatus(entry, { kind: 'error', tier: 'llm', message: '扩展后台连接中断，请点击重试' });
+      if (!response || response.ok === false) {
+        const candidate = response?.openaiError;
+        if (candidate && typeof candidate.message === 'string' &&
+            typeof formatOpenAIErrorMessage(candidate.code) === 'string' &&
+            (candidate.httpStatus === undefined || Number.isFinite(candidate.httpStatus))) {
+          showLlmFailure(entry, candidate);
+        } else {
+          setStatus(entry, { kind: 'error', tier: 'llm', message: '扩展后台连接中断，请点击重试' });
+        }
         return;
       }
-      if (response.ok === false && response.openaiError &&
-          typeof formatOpenAIErrorMessage(response.openaiError.code) === 'string') {
-        showLlmFailure(entry, response.openaiError);
-        return;
-      }
-      const payload = response.ok && 'openaiTranslation' in response ? response.openaiTranslation : null;
+      const payload = response.ok === true && 'openaiTranslation' in response ? response.openaiTranslation : null;
       const decoded = payload?.tweetId === entry.cacheId && typeof payload.content === 'string'
         ? decodeArticleChunkForOpenAI(encoded, payload.content) : null;
       if (!decoded) {
@@ -495,10 +510,23 @@ export function createArticleController(deps: ArticleControllerDeps) {
     try {
       if (run.tier === 'free') await translateFree(entry, run);
       else await translateLlm(entry, run);
-    } catch {
+    } catch (error) {
       if (!isRunCurrent(entry, run)) return;
-      if (run.tier === 'free') showOfflineFailure(entry, { code: 'CHROME_OFFLINE_ERROR', message: 'Offline translation failed' });
-      else showLlmFailure(entry, INVALID_RESPONSE);
+      warn('[x-auto-translate] article translation failed', {
+        articleId: entry.doc.articleId,
+        operation: run.tier === 'free' ? 'free_translate' : 'llm_translate',
+        errorName: safeErrorName(error),
+      });
+      if (run.tier === 'free') {
+        entry.needsOfflinePrewarm = false;
+        entry.lastMissingOfflineLang = undefined;
+        setStatus(entry, {
+          kind: 'error', tier: 'free',
+          message: formatErrorMessage({ code: 'CHROME_OFFLINE_ERROR', message: 'Offline translation failed' }),
+        });
+      } else {
+        setStatus(entry, { kind: 'error', tier: 'llm', message: '长文翻译失败，请点击重试' });
+      }
     } finally {
       if (active?.inFlight === run) {
         active.inFlight = null;
@@ -511,6 +539,7 @@ export function createArticleController(deps: ArticleControllerDeps) {
   function cancelPending(_reason: 'route_change' | 'stop' | 'pagehide' | 'document_change'): void {
     sessionGeneration += 1;
     const entry = active;
+    if (entry?.cacheLookupState === 'pending') entry.cacheLookupState = 'interrupted';
     const run = entry?.inFlight;
     if (!entry || !run) return;
     run.aborted = true;
@@ -537,15 +566,29 @@ export function createArticleController(deps: ArticleControllerDeps) {
     active = null;
   }
 
-  function sync(routeKey: string): void {
+  function sync(routeKey: string, options?: { dirty?: boolean }): void {
     if (!isActive()) return;
     currentRouteKey = routeKey;
+    if (options?.dirty === false && routeKey === lastSyncedRouteKey) {
+      if (active?.doc.readView.isConnected && active.bar.element.isConnected) {
+        resumeInterruptedCacheLookup(active);
+        return;
+      }
+      if (!active && skippedReadView?.isConnected) return;
+    }
+
+    lastSyncedRouteKey = routeKey;
+    skippedReadView = null;
     let next: ArticleDocument | null = null;
     for (const readView of doc.querySelectorAll<HTMLElement>(READ_VIEW)) {
       next = extractArticleDocument(readView, routeKey, doc);
       if (next) break;
+      skippedReadView ??= readView;
     }
-    if (next && active?.bar.element.isConnected && sameArticle(active.doc, next)) return;
+    if (next && active?.bar.element.isConnected && sameArticle(active.doc, next)) {
+      resumeInterruptedCacheLookup(active);
+      return;
+    }
     clearActive();
     if (!next) return;
 
@@ -562,7 +605,7 @@ export function createArticleController(deps: ArticleControllerDeps) {
     });
     if (!bar) return;
     const entry: ActiveArticle = {
-      doc: next, cacheId: makeArticleCacheId(next.articleId), bar, inFlight: null,
+      doc: next, cacheId: makeArticleCacheId(next.articleId), bar, inFlight: null, cacheLookupState: 'pending',
       needsOfflinePrewarm: false, renderedTier: null, showingTranslated: false, status: { kind: 'idle' },
     };
     active = entry;
@@ -582,6 +625,8 @@ export function createArticleController(deps: ArticleControllerDeps) {
       cancelPending('stop');
       removeAllArticleUi(doc);
       active = null;
+      skippedReadView = null;
+      lastSyncedRouteKey = null;
     },
     hasPendingLlm: () => active?.inFlight?.tier === 'llm',
   };

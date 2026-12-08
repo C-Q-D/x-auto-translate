@@ -107,6 +107,11 @@ function llmFailure(code: OpenAIErrorCode, httpStatus?: number): ExtensionRespon
   return { ok: false, error: privateText, openaiError: { code, message: privateText, httpStatus } };
 }
 
+type TestMutation = Pick<MutationRecord, 'type' | 'target'> & {
+  addedNodes?: Node[];
+  removedNodes?: Node[];
+};
+
 function harness(doc = parse(), overrides: ContentControllerDeps = {}) {
   const events = new EventTarget();
   const added: string[] = [];
@@ -189,8 +194,10 @@ function harness(doc = parse(), overrides: ContentControllerDeps = {}) {
     offlineAdapter,
     setLlm(fn: typeof translateMessage) { translateMessage = fn; },
     get mutationOptions() { return mutationOptions; },
-    mutate() {
-      onMutation([], {} as MutationObserver);
+    mutate(...records: TestMutation[]) {
+      onMutation(records.map((record) => ({
+        addedNodes: [], removedNodes: [], ...record,
+      }) as unknown as MutationRecord), {} as MutationObserver);
       for (const frame of frames.splice(0)) frame();
     },
     storageChanged: (...args: Parameters<StorageChangeListener>) => storageChanged(...args),
@@ -222,6 +229,82 @@ test('real reader, including a region and host tweet, yields 34 blocks and 30 ma
     assert.deepEqual([h.offlineCalls.length, h.nativeCalls.length, h.requests.length], [0, 0, 0]);
     h.controller.stop();
   }
+});
+
+test('article extraction skips comment and injected UI mutations, even for an untranslated Chinese article', () => {
+  for (const chinese of [false, true]) {
+    const doc = parse(reader + comment);
+    const rich = find(doc, richSelector);
+    if (chinese) {
+      find(doc, titleSelector).remove();
+      const block = find(rich, draftSelector);
+      block.textContent = '这是一篇应该跳过的中文长文。';
+      rich.replaceChildren(block);
+    }
+    const query = rich.querySelectorAll.bind(rich);
+    let extractions = 0;
+    rich.querySelectorAll = ((selector: string) => {
+      if (selector === draftSelector) extractions += 1;
+      return query(selector);
+    }) as typeof rich.querySelectorAll;
+
+    const h = harness(doc);
+    h.controller.start();
+    assert.equal(extractions, 1);
+    const bar = doc.querySelector(barSelector);
+    assert.equal(Boolean(bar), !chinese);
+    const reply = find(doc, '[data-testid="tweetText"]');
+    const replyText = find(reply, 'span').firstChild!;
+    const translatedBody = doc.createElement('div');
+    translatedBody.setAttribute('data-xat-article-block-body', 'true');
+    rich.append(translatedBody);
+    h.mutate(
+      { type: 'characterData', target: replyText },
+      { type: 'childList', target: rich, addedNodes: [translatedBody] },
+    );
+    translatedBody.remove();
+    h.mutate({ type: 'childList', target: rich, removedNodes: [translatedBody] });
+    if (bar) {
+      h.mutate(
+        { type: 'childList', target: bar, addedNodes: [doc.createElement('span')] },
+        { type: 'childList', target: bar.parentElement!, addedNodes: [bar] },
+      );
+    }
+    assert.equal(extractions, 1);
+    assert.equal(doc.querySelector(barSelector), bar);
+
+    const block = find(rich, draftSelector);
+    const newText = doc.createTextNode('The original article contents changed.');
+    block.replaceChildren(newText);
+    h.mutate({ type: 'childList', target: block, addedNodes: [newText] });
+    assert.equal(extractions, 2);
+    assert.ok(doc.querySelector(barSelector));
+    h.controller.stop();
+  }
+});
+
+test('insertion and removal of a wrapper containing a read view invalidate the article scan', () => {
+  const doc = parse();
+  find(doc, titleSelector).remove();
+  const rich = find(doc, richSelector);
+  const block = find(rich, draftSelector);
+  block.textContent = '整篇中文文章。';
+  rich.replaceChildren(block);
+  const h = harness(doc);
+  h.controller.start();
+  assert.equal(doc.querySelector(barSelector), null);
+
+  const wrapper = doc.createElement('section');
+  wrapper.innerHTML = reader;
+  doc.body.append(wrapper);
+  h.mutate({ type: 'childList', target: doc.body, addedNodes: [wrapper] });
+  assert.ok(wrapper.querySelector(barSelector));
+
+  wrapper.remove();
+  h.mutate({ type: 'childList', target: doc.body, removedNodes: [wrapper] });
+  assert.equal(wrapper.querySelector(barSelector), null);
+  assert.equal(doc.querySelector(barSelector), null);
+  h.controller.stop();
 });
 
 test('preview, shell, empty, nested, editable, quoted, Chinese and symbol-only documents have no controls', () => {
@@ -291,7 +374,8 @@ test('DOM article/analytics/time links precede route, media and canonical, exclu
   const ownCover = find(view, 'a[href*="/article/"]');
   const ownAnalytics = find(view, 'a[href*="/analytics"]');
   ownCover.setAttribute('href', '/writer/article/111');
-  ownAnalytics.setAttribute('href', '/writer/status/111/analytics');
+  ownAnalytics.setAttribute('href', '/writer/status/112/analytics');
+  view.prepend(ownAnalytics);
   const route = '/writer/status/222?new=true#section';
   assert.equal(resolveArticleId(view, rich, route, doc), '111');
 
@@ -307,7 +391,7 @@ test('DOM article/analytics/time links precede route, media and canonical, exclu
   h.controller.stop();
 
   ownCover.setAttribute('href', '//writer/article/333');
-  assert.equal(resolveArticleId(view, rich, route, doc), '111');
+  assert.equal(resolveArticleId(view, rich, route, doc), '112');
   ownAnalytics.setAttribute('href', '/\\writer/status/444/analytics');
   host.insertAdjacentHTML('afterbegin', '<a href="/writer/status/555"><time>Today</time></a>' +
     '<div data-testid="quoteTweet"><a href="/writer/article/666">Quote</a></div>');
@@ -353,17 +437,61 @@ test('article codec protects per-item links and exact ordered block markers', ()
   assert.equal(decodeArticleChunkForOpenAI(single, '翻译 [[xatlink_9]]'), null);
 });
 
+test('article decoding trims only edge newlines in linear time', () => {
+  const encoded = encodeArticleChunkForOpenAI(cacheId, [
+    [{ type: 'text', text: 'First' }], [{ type: 'text', text: 'Second' }],
+  ]);
+  const interior = 'a' + '\n'.repeat(200_000) + 'b';
+  const raw = '[[XATBLOCK_0]]\n\n' + interior + '\n\n[[XATBLOCK_1]]\n\nsecond\n\n';
+  const started = performance.now();
+  const decoded = decodeArticleChunkForOpenAI(encoded, raw);
+  const elapsed = performance.now() - started;
+  assert.deepEqual(decoded?.map((part) => part.text), [interior, 'second']);
+  assert.ok(elapsed < 2_000, 'Decoding took ' + elapsed.toFixed(0) + ' ms');
+});
+
 test('long blocks preserve newlines and atomic anchors while splitting safely by code point', () => {
   assert.equal(ARTICLE_MAX_CHUNK_CHARS, 2500);
   assert.equal(ARTICLE_MAX_CHUNK_BLOCKS, 8);
   assert.equal(ARTICLE_MAX_SINGLE_BLOCK_CHARS, 4500);
-  const sentence: SourceDomSegment = { type: 'text', text: 'One sentence. ' + 'a'.repeat(2482) + ' end' };
   const exact: SourceDomSegment = { type: 'text', text: 'x'.repeat(4500) };
   assert.deepEqual(splitLongBlockSegments([exact]), { parts: [[exact]], separators: [] });
-  assert.equal(splitLongBlockSegments([sentence], 13, 1).separators[0], ' ');
+
+  // The cap crosses a newline and also reaches a later sentence or word boundary.
+  const withNewline = splitLongBlockSegments([
+    { type: 'text', text: 'First line' }, { type: 'newline', text: '\n\n' },
+    { type: 'text', text: 'Next. end of the paragraph' },
+  ], 24, 24);
+  assert.deepEqual(withNewline.parts[0], [{ type: 'text', text: 'First line' }]);
+  assert.equal(withNewline.separators[0], '\n\n');
+
+  const withSentence = splitLongBlockSegments([
+    { type: 'text', text: 'One sentence. More words continue' },
+  ], 25, 25);
+  assert.deepEqual(withSentence.parts[0], [{ type: 'text', text: 'One sentence.' }]);
+  assert.equal(withSentence.separators[0], ' ');
 
   const doc = parse();
   const node = doc.createElement('p');
+  node.innerHTML = 'abcdefghij<a href="/fixed">fixedlink</a> remaining words';
+  const crossing = extractSourceDomSegments(node);
+  const crossed = splitLongBlockSegments(crossing, 12, 12);
+  assert.deepEqual(crossed.parts[0], [{ type: 'text', text: 'abcdefghij' }]);
+  assert.deepEqual(crossed.parts[1][0], crossing[1]);
+  assert.equal(crossed.parts.flat().filter((segment) => segment.type === 'anchor').length, 1);
+
+  for (const tail of ['<br><a href="/one">one</a><br> <a href="/two">two</a>   ', ' '.repeat(30)]) {
+    node.innerHTML = 'a'.repeat(24) + tail;
+    const source = extractSourceDomSegments(node);
+    const split = splitLongBlockSegments(source, 12, 12);
+    assert.equal(split.parts.length, 2);
+    assert.equal(split.separators.length, 1);
+    const raw = (items: ReadonlyArray<SourceDomSegment>) =>
+      items.map((item) => item.type === 'anchor' ? item.anchor.href : item.text).join('');
+    assert.equal(raw(split.parts[0]) + split.separators[0] + raw(split.parts[1]), raw(source));
+    assert.ok(split.parts.every((part) => encodeArticleChunkForOpenAI(cacheId, [part]).encodedText.trim().length > 0));
+  }
+
   node.innerHTML = 'A real sentence.' + '😀'.repeat(4600) +
     '<br><br><a href="https://example.test/A">link</a><br> \n<a href="/somewhere">more</a>   ';
   const segments = extractSourceDomSegments(node);
@@ -476,6 +604,55 @@ test('article cache keeps current LLM priority and orders eviction across both r
   const tiedCache = createPersistentTranslationCache({ area: tied.area, now: () => now, maxEntries: 2 });
   assert.equal((await tiedCache.cleanupExpiredAndEvict()).removedEvicted, 1);
   assert.ok(!tied.rows.has(makeCacheKey('a')));
+});
+
+test('article reads wait for a preceding write before reading storage', async () => {
+  const value = cacheValue(article(parse()));
+  const { area } = stored();
+  const gate = deferred<void>();
+  const set = area.set;
+  area.set = async (items) => {
+    await gate.promise;
+    await set(items);
+  };
+  const cache = createPersistentTranslationCache({ area, now: () => firstTime });
+  const write = cache.setArticle!(value);
+  let readFinished = false;
+  const lookup = cache.getArticle!(cacheId, value).then((result) => {
+    readFinished = true;
+    return result;
+  });
+  try {
+    await settle();
+    assert.equal(readFinished, false);
+  } finally {
+    gate.resolve();
+  }
+  assert.equal(await write, 'written');
+  assert.deepEqual(await lookup, value);
+});
+
+test('article miss removes cloned corrupt data and keeps a valid concurrent repair', async () => {
+  const value = cacheValue(article(parse()));
+  const key = makeCacheKey(cacheId);
+  const { area, rows } = stored({ [key]: [] });
+  const cache = createPersistentTranslationCache({ area, now: () => firstTime });
+  assert.equal(await cache.getArticle!(cacheId, value), null);
+  assert.equal(rows.has(key), false);
+
+  rows.set(key, { ...value, blocks: [] });
+  const get = area.get;
+  let first = true;
+  area.get = async (keys) => {
+    const snapshot = await get(keys);
+    if (first) {
+      first = false;
+      rows.set(key, value);
+    }
+    return snapshot;
+  };
+  assert.equal(await cache.getArticle!(cacheId, { ...value, sourceHash: 'different source' }), null);
+  assert.deepEqual(rows.get(key), value);
 });
 
 test('article lookup only removes the stale value observed, retaining a concurrent fresh write', async () => {
@@ -820,6 +997,54 @@ test('runtime disconnect, mismatched IDs and failed-tier buttons recover indepen
   h.controller.stop();
 });
 
+test('article backend failures without a valid OpenAI error show a disconnected retry without warnings', async () => {
+  const doc = parse();
+  const h = harness(doc);
+  const failures = [
+    { ok: false, error: 'TimeoutError' },
+    { ok: false, error: 'INVALID_MESSAGE' },
+    { ok: false, error: privateText, openaiError: { code: 'OPENAI_SERVER_ERROR', message: 42 } },
+    { ok: false, error: privateText, openaiError: { code: 'NOT_AN_OPENAI_CODE', message: privateText } },
+    llmFailure('OPENAI_SERVER_ERROR', Number.NaN),
+  ];
+  h.controller.start();
+  for (const [index, response] of failures.entries()) {
+    h.setLlm(async () => response as ExtensionResponse);
+    h.click(index ? 'llm-retry' : 'llm');
+    await settle();
+    assert.equal(find(doc, messageSelector).textContent, '扩展后台连接中断，请点击重试');
+    assert.ok(doc.querySelector('[data-xat-article-llm-retry]'));
+    assert.equal(doc.querySelector(loadingSelector), null);
+    assert.equal(doc.querySelector(bodySelector), null);
+  }
+  assert.equal(h.requests.length, failures.length);
+  assert.deepEqual(h.warnings, []);
+  h.controller.stop();
+});
+
+test('unexpected local translation errors report sanitized operation names and local retry states', async () => {
+  const doc = parse();
+  const h = harness(doc, {
+    createRequestId() { throw new RangeError(privateText); },
+  });
+  h.offlineAdapter.translate = async () => { throw new TypeError(privateText); };
+  h.controller.start();
+  h.click('llm');
+  await settle();
+  assert.equal(find(doc, messageSelector).textContent, '长文翻译失败，请点击重试');
+  assert.ok(doc.querySelector('[data-xat-article-llm-retry]'));
+  h.click('free');
+  await settle();
+  assert.ok(doc.querySelector('[data-xat-article-free-retry]'));
+  assert.equal(doc.querySelector(loadingSelector), null);
+  assert.deepEqual(h.warnings, [
+    { articleId, operation: 'llm_translate', errorName: 'RangeError' },
+    { articleId, operation: 'free_translate', errorName: 'TypeError' },
+  ]);
+  assert.equal(h.requests.length, 0);
+  h.controller.stop();
+});
+
 test('pagehide shares one lazy listener between tweet and article, and cancels exactly the second pending chunk', async () => {
   const doc = parse(reader + comment);
   const tweet = find(doc, 'article[data-testid="tweet"]');
@@ -945,6 +1170,54 @@ test('storage disable stops in-flight free work, restores DOM and isolates artic
   second.controller.stop();
 });
 
+test('an interrupted cache read is retried when the same article survives a route change', async () => {
+  for (const viaCompose of [false, true]) {
+    const doc = parse();
+    const initial = article(doc);
+    const saved = cacheValue(initial);
+    const cache = createPersistentTranslationCache({ area: null });
+    const stale = deferred<ArticleCacheEntry>();
+    const resumed = deferred<ArticleCacheEntry>();
+    let reads = 0;
+    const h = harness(doc, {
+      persistentCache: {
+        ...cache,
+        getArticle(id, source) {
+          assert.equal(id, cacheId);
+          assert.deepEqual(source, initial.source);
+          reads += 1;
+          return reads === 1 ? stale.promise : resumed.promise;
+        },
+      },
+    });
+    h.controller.start();
+    const bar = find(doc, barSelector);
+    assert.equal(reads, 1);
+
+    if (viaCompose) {
+      h.history.pushState(null, '', '/compose/post');
+      h.controller.checkRouteChange();
+      assert.equal(reads, 1);
+    }
+    h.history.pushState(null, '', articleRoute + '?normalized=1');
+    h.controller.checkRouteChange();
+    assert.equal(find(doc, barSelector), bar);
+    assert.equal(reads, 2);
+    stale.resolve(cacheValue(initial, 'free'));
+    await settle();
+    assert.equal(doc.querySelector(bodySelector), null);
+
+    resumed.resolve(saved);
+    await settle();
+    assert.equal(bar.getAttribute('data-xat-article-tier'), 'llm');
+    assert.equal(doc.querySelectorAll(bodySelector).length, 30);
+    h.mutate();
+    assert.equal(reads, 2);
+    assert.equal(h.requests.length, 0);
+    h.controller.stop();
+  }
+});
+
 test('in-place characterData edits invalidate the cache and stale async reads cannot overwrite edits or newer sessions', async () => {
   const doc = parse();
   const initial = article(doc);
@@ -968,7 +1241,7 @@ test('in-place characterData edits invalidate the cache and stale async reads ca
   await settle();
   assert.equal(doc.querySelector(bodySelector), null);
   assert.equal(h.mutationOptions?.characterData, true);
-  h.mutate();
+  h.mutate({ type: 'characterData', target: textNode });
   await settle();
   assert.notEqual(find(doc, barSelector), bar);
   assert.ok(!rows.has(makeCacheKey(cacheId)));
@@ -997,18 +1270,28 @@ test('in-place characterData edits invalidate the cache and stale async reads ca
 
 test('fingerprint is checked before committing translated DOM or writing cache even before the next scan', async () => {
   const doc = parse();
+  const initial = article(doc);
+  const { sourceEl } = initial.blocks[0];
+  const text = sourceEl.firstChild;
+  assert.ok(text && text.nodeType === 3);
   const { area, rows } = stored();
   const h = harness(doc, { persistentCache: createPersistentTranslationCache({ area, now: () => firstTime }) });
   const gate = deferred<void>();
+  let translatedBlocks = 0;
   h.offlineAdapter.translate = async (request) => {
     await gate.promise;
+    translatedBlocks += 1;
     return okResult(translated(request.tweetId));
   };
   h.controller.start();
   h.click('free');
-  find(doc, titleSelector).textContent = 'An in-place author edit that happened during translation';
+  text.nodeValue = 'An in-place author edit that happened during translation';
+  assert.equal(text.parentElement, sourceEl);
+  assert.equal(sourceEl.isConnected, true);
   gate.resolve();
   await settle();
+  assert.equal(sourceEl.isConnected, true);
+  assert.equal(translatedBlocks, initial.blocks.filter((block) => block.translatable).length);
   assert.equal(doc.querySelector(bodySelector), null);
   assert.equal(doc.querySelector(loadingSelector), null);
   assert.equal(rows.size, 0);

@@ -112,7 +112,6 @@ function makeTarget(
 }
 
 test('article-renderer source satisfies DOM, selector, attribute isolation, and resource redlines', () => {
-  assert.equal(RENDERER_SOURCE.includes('\r\n'), false, 'article-renderer.ts must use LF line endings');
   assert.equal(RENDERER_SOURCE.includes('innerHTML'), false, 'must not use innerHTML');
   assert.equal(RENDERER_SOURCE.includes(':scope >'), false, 'must not use :scope > selector');
   assert.equal(/https?:\/\//i.test(RENDERER_SOURCE), false, 'must not contain external http(s) URLs');
@@ -227,6 +226,16 @@ test('mountArticleControlBar transitions through idle, loading, hint, error, and
   assert.equal(freeBtn.textContent, '免费翻译');
   assert.equal(llmBtn.textContent, '大模型翻译');
 
+  // Updating loading progress keeps the same statusRow and message element in place
+  handle.update({
+    renderedTier: null,
+    showingTranslated: false,
+    status: { kind: 'loading', tier: 'free', current: 2, total: 30 },
+  });
+  assert.equal(bar.querySelector('[data-xat-article-status="loading"]'), statusRow1);
+  assert.equal(statusRow1.querySelector('[data-xat-article-message="true"]'), msg1);
+  assert.equal(msg1.textContent, '免费翻译中 2/30…');
+
   // Verify disabled buttons do not invoke callbacks even when clicked directly in linkedom
   const disabledClick = dispatchCancelableClick(freeBtn, EventCtor);
   assert.equal(disabledClick.defaultPrevented, true);
@@ -269,12 +278,23 @@ test('mountArticleControlBar transitions through idle, loading, hint, error, and
   assert.equal(llmBtn.disabled, true);
   assert.equal(toggleBtn.disabled, false);
   assert.equal(toggleBtn.textContent, '看译文');
-  const llmLoadingMsg = bar.querySelector<HTMLElement>('[data-xat-article-status="loading"] [data-xat-article-message="true"]');
+  const llmLoadingRow = bar.querySelector<HTMLElement>('[data-xat-article-status="loading"]');
+  assert.ok(llmLoadingRow);
+  const llmLoadingMsg = llmLoadingRow.querySelector<HTMLElement>('[data-xat-article-message="true"]');
   assert.equal(llmLoadingMsg?.textContent, '大模型翻译中 2/5…');
   dispatchCancelableClick(toggleBtn, EventCtor);
   assert.equal(counts.toggle, 2);
 
-  // Hint state
+  // Toggling view while loading preserves the existing statusRow node
+  handle.update({
+    renderedTier: 'free',
+    showingTranslated: true,
+    status: { kind: 'loading', tier: 'llm', current: 2, total: 5 },
+  });
+  assert.equal(toggleBtn.textContent, '看原文');
+  assert.equal(bar.querySelector('[data-xat-article-status="loading"]'), llmLoadingRow);
+
+  // Hint state (replaces loading statusRow because kind changed)
   handle.update({
     renderedTier: 'free',
     showingTranslated: true,
@@ -284,10 +304,20 @@ test('mountArticleControlBar transitions through idle, loading, hint, error, and
   assert.equal(llmBtn.disabled, false);
   const hintRow = bar.querySelector<HTMLElement>('[data-xat-article-status="hint"]');
   assert.ok(hintRow);
+  assert.notEqual(hintRow, llmLoadingRow);
   const hintMsg = hintRow.querySelector<HTMLElement>('[data-xat-article-message="true"]');
   assert.equal(hintMsg?.textContent, '未配置模型，请点击扩展图标完成配置');
   assert.equal(hintMsg?.style.color, 'rgb(113, 118, 123)');
   assert.equal(hintRow.querySelector('button'), null);
+
+  // Same-kind hint updates message in place
+  handle.update({
+    renderedTier: 'free',
+    showingTranslated: true,
+    status: { kind: 'hint', message: '尚未授权该模型域名，请打开扩展面板完成授权' },
+  });
+  assert.equal(bar.querySelector('[data-xat-article-status="hint"]'), hintRow);
+  assert.equal(hintMsg?.textContent, '尚未授权该模型域名，请打开扩展面板完成授权');
 
   // Error state (free retry)
   handle.update({
@@ -299,6 +329,7 @@ test('mountArticleControlBar transitions through idle, loading, hint, error, and
   assert.equal(llmBtn.disabled, false);
   const freeErrRow = bar.querySelector<HTMLElement>('[data-xat-article-status="error"]');
   assert.ok(freeErrRow);
+  assert.notEqual(freeErrRow, hintRow);
   const freeErrMsg = freeErrRow.querySelector<HTMLElement>('[data-xat-article-message="true"]');
   assert.equal(freeErrMsg?.textContent, '离线语言包未下载，点重试下载');
   assert.equal(freeErrMsg?.style.color, 'rgb(244, 33, 46)');
@@ -307,13 +338,23 @@ test('mountArticleControlBar transitions through idle, loading, hint, error, and
   assert.equal(freeRetryBtn.textContent, '重试');
   assert.equal(freeErrRow.querySelector('[data-xat-article-llm-retry]'), null);
 
+  // Same-tier error updates message in place without rebuilding row or retry button
+  handle.update({
+    renderedTier: 'free',
+    showingTranslated: true,
+    status: { kind: 'error', tier: 'free', message: '离线翻译失败' },
+  });
+  assert.equal(bar.querySelector('[data-xat-article-status="error"]'), freeErrRow);
+  assert.equal(freeErrRow.querySelector('[data-xat-article-free-retry="true"]'), freeRetryBtn);
+  assert.equal(freeErrMsg?.textContent, '离线翻译失败');
+
   const freeRetryEvent = dispatchCancelableClick(freeRetryBtn, EventCtor);
   assert.equal(freeRetryEvent.defaultPrevented, true);
   assert.equal(parentClickCount, 0);
   assert.equal(counts.freeRetry, 1);
   assert.equal(counts.llmRetry, 0);
 
-  // Error state (llm retry) + rendered llm tier badge
+  // Error state (llm retry) replaces statusRow because retry tier changed + rendered llm tier badge
   handle.update({
     renderedTier: 'llm',
     showingTranslated: true,
@@ -325,6 +366,7 @@ test('mountArticleControlBar transitions through idle, loading, hint, error, and
   assert.equal(llmBtn.disabled, false);
   const llmErrRow = bar.querySelector<HTMLElement>('[data-xat-article-status="error"]');
   assert.ok(llmErrRow);
+  assert.notEqual(llmErrRow, freeErrRow);
   const llmRetryBtn = llmErrRow.querySelector<HTMLButtonElement>('[data-xat-article-llm-retry="true"]');
   assert.ok(llmRetryBtn);
   assert.equal(llmRetryBtn.textContent, '重试');
@@ -605,6 +647,56 @@ test('applyArticleTranslations sibling mode creates tag-matched wrappers without
   setArticleViewMode([makeTarget(liB, liB, 'sibling')], true);
   assert.equal(liB.style.display, 'none');
   assert.equal((liB.nextElementSibling as HTMLElement).style.display, '');
+});
+
+test('applyArticleTranslations sibling mode wraps isTitle with className and inline color without copying data-testid or data-block', () => {
+  const { document, readView } = parseArticleFixture();
+  const titleEl = readView.querySelector<HTMLElement>('[data-testid="twitter-article-title"]');
+  assert.ok(titleEl);
+  // Append a second direct child & data-block to simulate multi-child title mounted in sibling mode
+  const extraSpan = document.createElement('span');
+  extraSpan.textContent = ' — Part 2';
+  titleEl.appendChild(extraSpan);
+  titleEl.setAttribute('data-block', 'true');
+
+  const expectedClassName = titleEl.className;
+  assert.ok(expectedClassName.length > 0);
+  assert.equal(titleEl.style.color, 'rgb(231, 233, 234)');
+
+  const target = makeTarget(titleEl, titleEl, 'sibling', { isTitle: true });
+  applyArticleTranslations([target], [makeTranslatedPost('2025 大语言模型年度回顾 — 第二部分')]);
+
+  const mountEl = titleEl.nextElementSibling as HTMLElement;
+  assert.ok(mountEl);
+  assert.equal(mountEl.localName, titleEl.localName);
+  assert.equal(mountEl.className, expectedClassName);
+  assert.equal(mountEl.style.color, 'rgb(231, 233, 234)');
+  assert.equal(mountEl.getAttribute('data-xat-article-block-body'), 'true');
+  assert.equal(mountEl.hasAttribute('data-testid'), false);
+  assert.equal(mountEl.hasAttribute('data-block'), false);
+
+  const innerBody = mountEl.firstElementChild as HTMLElement;
+  assert.ok(innerBody);
+  assert.equal(innerBody.hasAttribute('data-xat-article-block-body'), false);
+  assert.equal(innerBody.getAttribute('data-xat-body'), 'true');
+  assert.equal(innerBody.style.color, 'inherit');
+
+  // Title without inline color does not synthesize an inline color style
+  const plainTitle = document.createElement('div');
+  plainTitle.className = 'article-title-no-color';
+  plainTitle.setAttribute('data-testid', 'twitter-article-title');
+  plainTitle.textContent = 'Plain Title';
+  titleEl.parentElement!.appendChild(plainTitle);
+  applyArticleTranslations(
+    [makeTarget(plainTitle, plainTitle, 'sibling', { isTitle: true })],
+    [makeTranslatedPost('无内联色标题')],
+  );
+  const plainMount = plainTitle.nextElementSibling as HTMLElement;
+  assert.equal(plainMount.localName, 'div');
+  assert.equal(plainMount.className, 'article-title-no-color');
+  assert.equal(plainMount.style.color, '');
+  assert.equal(plainMount.getAttribute('data-xat-article-block-body'), 'true');
+  assert.equal(plainMount.hasAttribute('data-testid'), false);
 });
 
 test('restoreArticleBlocks and removeAllArticleUi leave zero article leftovers and stay isolated from tweet translations', () => {

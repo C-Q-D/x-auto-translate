@@ -212,6 +212,14 @@ export function encodeArticleChunkForOpenAI(
   return { tweetId: articleCacheId, encodedText, placeholders, linkPrefix, blockPrefix, itemCount };
 }
 
+function trimNewlines(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 10) start += 1;
+  while (end > start && value.charCodeAt(end - 1) === 10) end -= 1;
+  return value.slice(start, end);
+}
+
 export function decodeArticleChunkForOpenAI(encoded: EncodedArticleChunk, rawContent: string): TranslatedPost[] | null {
   const normalized = rawContent.replace(/\r\n?/g, '\n');
   if (!normalized.trim() || encoded.itemCount < 1) return null;
@@ -223,7 +231,7 @@ export function decodeArticleChunkForOpenAI(encoded: EncodedArticleChunk, rawCon
     if (matches.length !== encoded.itemCount || normalized.slice(0, matches[0].index).trim()) return null;
     if (matches.some((match, index) => match[1] !== String(index))) return null;
     items = matches.map((match, i) =>
-      normalized.slice(match.index + match[0].length, matches[i + 1]?.index).replace(/^\n+|\n+$/g, ''));
+      trimNewlines(normalized.slice(match.index + match[0].length, matches[i + 1]?.index)));
   }
 
   const linkPattern = new RegExp(`\\[\\[${encoded.linkPrefix}_(\\d+)\\]\\]`, 'g');

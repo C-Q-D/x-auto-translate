@@ -393,25 +393,28 @@ export function createPersistentTranslationCache(options: PersistentCacheOptions
     async getArticle(articleCacheId, source) {
       if (!area || !isArticleCacheId(articleCacheId) || source.sourceTruncated !== false) return null;
       const key = makeCacheKey(articleCacheId);
+      await pendingWrite.catch(() => {});
       const stored = await withTimeout(area.get(key), operationTimeoutMs);
       if (!Object.hasOwn(stored, key)) return null;
       const observed = stored[key];
-      const isHit = (entry: unknown): entry is ArticleCacheEntry =>
-        isValidArticleCacheEntry(entry, articleCacheId) && !isEntryExpired(entry, now(), ttlMs) &&
-        entry.sourceHash === source.sourceHash;
-      if (isHit(observed)) return observed;
+      if (isValidArticleCacheEntry(observed, articleCacheId) && !isEntryExpired(observed, now(), ttlMs) &&
+          observed.sourceHash === source.sourceHash) return observed;
 
       return runWriteInOrder(async () => {
         const latest = await withTimeout(area.get(key), operationTimeoutMs);
         if (!Object.hasOwn(latest, key)) return null;
         const current = latest[key];
-        if (isHit(current)) return current;
-        const unchanged = isRecord(observed) && isRecord(current)
-          ? observed.updatedAt === current.updatedAt && observed.createdAt === current.createdAt &&
-            observed.sourceHash === current.sourceHash && observed.tier === current.tier &&
-            observed.provider === current.provider
-          : Object.is(observed, current);
-        if (unchanged) await removeWithTimeout(area, key);
+        const verifyNowMs = now();
+        if (!isValidArticleCacheEntry(current, articleCacheId) || isEntryExpired(current, verifyNowMs, ttlMs)) {
+          await removeWithTimeout(area, key);
+        } else if (current.sourceHash === source.sourceHash) {
+          return current;
+        } else if (isValidArticleCacheEntry(observed, articleCacheId) &&
+          observed.updatedAt === current.updatedAt && observed.createdAt === current.createdAt &&
+          observed.sourceHash === current.sourceHash && observed.tier === current.tier &&
+          observed.provider === current.provider) {
+          await removeWithTimeout(area, key);
+        }
         return null;
       });
     },

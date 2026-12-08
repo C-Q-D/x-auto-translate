@@ -54,6 +54,29 @@ export const MAX_MEMORY_CACHE_SIZE = 500;
 export const DEFAULT_EXPAND_TIMEOUT_MS = 2_500;
 
 const ARTICLE_SELECTOR = 'article[data-testid="tweet"]';
+const ARTICLE_READ_VIEW_SELECTOR = '[data-testid="twitterArticleReadView"]';
+const ARTICLE_UI_SELECTOR = '[data-xat-article-bar], [data-xat-article-block-body]';
+
+function affectsArticleReadView(record: MutationRecord): boolean {
+  const target = record.target.nodeType === 1 ? record.target as Element : record.target.parentElement;
+  if (target?.closest(ARTICLE_UI_SELECTOR)) return false;
+  const inReadView = Boolean(target?.closest(ARTICLE_READ_VIEW_SELECTOR));
+  if (record.type === 'characterData') return inReadView;
+
+  for (const nodes of [record.addedNodes, record.removedNodes]) {
+    for (const node of nodes) {
+      if (node.nodeType === 1) {
+        const element = node as Element;
+        if (element.matches(ARTICLE_UI_SELECTOR)) continue;
+        if (inReadView || element.matches(ARTICLE_READ_VIEW_SELECTOR) ||
+            element.querySelector(ARTICLE_READ_VIEW_SELECTOR)) return true;
+      } else if (inReadView) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 type ContentWindowLike = RouteWindowLike & { readonly scrollY?: number };
 
@@ -271,6 +294,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   let settingsModal: SettingsModalController | undefined;
   let hasRuntimeMessageListener = false;
   let pageHideBound = false;
+  let articleDirty = true;
   const articleController = createArticleController({
     doc, freeTierTranslator, sendMessage, createRequestId, persistentCache, warn: warnFn,
     isActive: () => { routeObserver?.checkNow(); return isEnabled && !isSkippedPage(); },
@@ -1563,7 +1587,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
         (err) => warnCacheFailure(newLookups[0].tweetId, 'get', err, newLookups.length));
     }
     checkBatchUnlock();
-    articleController.sync(currentRouteKey);
+    articleController.sync(currentRouteKey, { dirty: articleDirty });
+    articleDirty = false;
   }
 
   function scheduleScan(): void {
@@ -1651,6 +1676,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
   function handleRouteChange(nextRouteKey: string, prevRouteKey: string): void {
     const wasSkipped = isSkippedPage(prevRouteKey);
     currentRouteKey = nextRouteKey;
+    articleDirty = true;
     if (!isEnabled) {
       return;
     }
@@ -1679,6 +1705,7 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
       return;
     }
     isEnabled = true;
+    articleDirty = true;
     scheduler.reset(readScrollY());
     routeObserver = createRouteObserver({
       getRouteKey,
@@ -1689,7 +1716,8 @@ export function createContentController(deps: ContentControllerDeps = {}): Conte
     });
     currentRouteKey = routeObserver.getCurrentRouteKey();
     routeWin?.addEventListener('scroll', onScroll, { passive: true });
-    mutationObserver = createMutationObserver(() => {
+    mutationObserver = createMutationObserver((records = []) => {
+      if (!articleDirty && records.some(affectsArticleReadView)) articleDirty = true;
       routeObserver?.checkNow();
       if (!isSkippedPage()) {
         scheduleScan();
