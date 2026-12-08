@@ -283,6 +283,34 @@ test('article extraction skips comment and injected UI mutations, even for an un
   }
 });
 
+test('a late host tweet link outside the read view supplies the article ID on a nonnumeric route', () => {
+  const doc = parse('<article data-testid="tweet"><header></header>' + reader + '</article>');
+  const host = find(doc, 'article[data-testid="tweet"]');
+  const header = find(host, 'header');
+  const view = find(host, readSelector);
+  for (const anchor of view.querySelectorAll('a[href^="/"][href*="/article/"], a[href^="/"][href$="/analytics"]')) {
+    anchor.removeAttribute('href');
+  }
+
+  const h = harness(doc);
+  h.history.pushState(null, '', '/sample_author');
+  h.controller.start();
+  assert.equal(doc.querySelector(barSelector), null);
+
+  const link = doc.createElement('a');
+  link.setAttribute('href', '/sample_author/article/111');
+  header.append(link);
+  h.mutate({ type: 'childList', target: header, addedNodes: [link] });
+  assert.equal(find(doc, barSelector).getAttribute('data-xat-article-bar'), '111');
+
+  const analytics = doc.createElement('a');
+  analytics.setAttribute('href', '/sample_author/status/112/analytics');
+  link.replaceWith(analytics);
+  h.mutate({ type: 'childList', target: header, addedNodes: [analytics], removedNodes: [link] });
+  assert.equal(find(doc, barSelector).getAttribute('data-xat-article-bar'), '112');
+  h.controller.stop();
+});
+
 test('insertion and removal of a wrapper containing a read view invalidate the article scan', () => {
   const doc = parse();
   find(doc, titleSelector).remove();

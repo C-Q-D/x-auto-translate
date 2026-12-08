@@ -18,7 +18,7 @@ import type { FreeTierTranslation, OpenAIError, Result, StructuredError, Transla
 import type { ContentCommandMessage, ContentCommandResponse, ExtensionMessage, ExtensionResponse } from '../shared/messages.ts';
 import type { OfflinePackController, OfflinePackSnapshot } from '../shared/offline-languages.ts';
 import { DEFAULT_BATCH_SIZE, STORAGE_KEYS, getDefaultCacheStorageArea, parseBatchSize, readBatchSize, readEnabled } from '../shared/storage.ts';
-import { createArticleController } from './article-controller.ts';
+import { ARTICLE_READ_VIEW_SELECTOR, ARTICLE_UI_SELECTOR, createArticleController } from './article-controller.ts';
 import { BatchScheduler } from './batch-scheduler.ts';
 import type { StandbyItem, StandbyTarget } from './batch-scheduler.ts';
 import {
@@ -54,14 +54,16 @@ export const MAX_MEMORY_CACHE_SIZE = 500;
 export const DEFAULT_EXPAND_TIMEOUT_MS = 2_500;
 
 const ARTICLE_SELECTOR = 'article[data-testid="tweet"]';
-const ARTICLE_READ_VIEW_SELECTOR = '[data-testid="twitterArticleReadView"]';
-const ARTICLE_UI_SELECTOR = '[data-xat-article-bar], [data-xat-article-block-body]';
 
 function affectsArticleReadView(record: MutationRecord): boolean {
   const target = record.target.nodeType === 1 ? record.target as Element : record.target.parentElement;
   if (target?.closest(ARTICLE_UI_SELECTOR)) return false;
   const inReadView = Boolean(target?.closest(ARTICLE_READ_VIEW_SELECTOR));
   if (record.type === 'characterData') return inReadView;
+  if (!inReadView && record.type === 'childList') {
+    const hostTweet = target?.closest(ARTICLE_SELECTOR);
+    if (hostTweet?.querySelector(ARTICLE_READ_VIEW_SELECTOR)) return true;
+  }
 
   for (const nodes of [record.addedNodes, record.removedNodes]) {
     for (const node of nodes) {

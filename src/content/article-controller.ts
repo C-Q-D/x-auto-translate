@@ -18,7 +18,7 @@ import {
 import { formatErrorMessage, formatOpenAIInlineError } from './renderer.ts';
 import { extractPathnameFromRouteKey, isSkippedPathname } from './route-observer.ts';
 
-const READ_VIEW = '[data-testid="twitterArticleReadView"]';
+export const ARTICLE_READ_VIEW_SELECTOR = '[data-testid="twitterArticleReadView"]';
 const RICH_VIEW = '[data-testid="twitterArticleRichTextView"]';
 const TITLE = '[data-testid="twitter-article-title"]';
 const TWEET = 'article[data-testid="tweet"]';
@@ -26,7 +26,7 @@ const SIMPLE_TWEET = '[data-testid="simpleTweet"]';
 const QUOTE_OR_CARD = '[data-testid="quoteTweet"], [data-testid="card.wrapper"]';
 const LINK_CARD = '[role="link"][tabindex="0"]';
 const EMBEDDED_TWEET = `${TWEET}, ${SIMPLE_TWEET}, ${QUOTE_OR_CARD}`;
-const INJECTED = '[data-xat-article-block-body], [data-xat-article-bar]';
+export const ARTICLE_UI_SELECTOR = '[data-xat-article-bar], [data-xat-article-block-body]';
 const CAPTION = '.twitter-article-media-caption-id';
 const DRAFT_BLOCK = '[data-block="true"]';
 const CODE_CONTAINER = 'pre, .longform-code-block, .public-DraftStyleDefault-pre';
@@ -62,8 +62,8 @@ function hostTweetOf(readView: Element): Element | null {
 }
 
 export function isValidReadView(readView: Element): boolean {
-  if (!readView.matches(READ_VIEW) || isInsideNonTargetRegion(readView) ||
-      readView.parentElement?.closest(READ_VIEW) || readView.closest(`${SIMPLE_TWEET}, ${QUOTE_OR_CARD}`)) return false;
+  if (!readView.matches(ARTICLE_READ_VIEW_SELECTOR) || isInsideNonTargetRegion(readView) ||
+      readView.parentElement?.closest(ARTICLE_READ_VIEW_SELECTOR) || readView.closest(`${SIMPLE_TWEET}, ${QUOTE_OR_CARD}`)) return false;
   const host = hostTweetOf(readView);
   return host
     ? !host.parentElement?.closest(TWEET) && !isInsideQuoteOrCardWithin(host, readView)
@@ -85,9 +85,9 @@ export function resolveArticleId(readView: Element, richView: Element, routeKey:
   let timeId: string | undefined;
   for (const scope of host ? [readView, host] : [readView]) {
     for (const anchor of scope.querySelectorAll('a[href]')) {
-      const owner = anchor.closest(READ_VIEW);
+      const owner = anchor.closest(ARTICLE_READ_VIEW_SELECTOR);
       if ((scope === readView ? owner !== readView : owner !== null) || richView.contains(anchor) ||
-          anchor.closest(`${INJECTED}, ${TITLE}`) ||
+          anchor.closest(`${ARTICLE_UI_SELECTOR}, ${TITLE}`) ||
           isInsideNonTargetRegion(anchor) || (scope === readView && isInsideEmbeddedTweet(anchor, readView)) ||
           isInsideQuoteOrCardWithin(scope, anchor) || hasAncestorWithin(anchor, scope, (el) => el.matches(SIMPLE_TWEET))) continue;
       const href = anchor.getAttribute('href') ?? '';
@@ -108,8 +108,8 @@ export function resolveArticleId(readView: Element, richView: Element, routeKey:
   if (routeId) return routeId;
 
   for (const anchor of richView.querySelectorAll('a[href]')) {
-    if (isInsideEmbeddedTweet(anchor, readView) || isInsideNonTargetRegion(anchor) || anchor.closest(INJECTED) ||
-        anchor.closest(READ_VIEW) !== readView) continue;
+    if (isInsideEmbeddedTweet(anchor, readView) || isInsideNonTargetRegion(anchor) || anchor.closest(ARTICLE_UI_SELECTOR) ||
+        anchor.closest(ARTICLE_READ_VIEW_SELECTOR) !== readView) continue;
     const href = anchor.getAttribute('href') ?? '';
     const mediaId = isRelativeArticlePath(href)
       ? href.match(/^\/[^/?#]+\/article\/(\d+)\/media\/\d+(?:\/|[?#]|$)/)?.[1]
@@ -144,8 +144,8 @@ function articleLang(node: Element, boundary: Element): string | null {
 }
 
 function shouldSkipDraftBlock(el: HTMLElement, readView: Element, richView: Element): boolean {
-  if (el.closest(INJECTED) || isInsideNonTargetRegion(el) || isInsideEmbeddedTweet(el, readView) ||
-      el.closest(READ_VIEW) !== readView || el.localName === 'section') return true;
+  if (el.closest(ARTICLE_UI_SELECTOR) || isInsideNonTargetRegion(el) || isInsideEmbeddedTweet(el, readView) ||
+      el.closest(ARTICLE_READ_VIEW_SELECTOR) !== readView || el.localName === 'section') return true;
   const section = el.parentElement?.closest('section');
   const caption = el.closest(CAPTION);
   if (section && section !== richView && richView.contains(section) &&
@@ -179,8 +179,8 @@ function asArticleBlock(blockEl: HTMLElement, isTitle: boolean, langBoundary: El
 export function extractArticleDocument(readView: HTMLElement, routeKey: string, doc: Document): ArticleDocument | null {
   if (!isValidReadView(readView)) return null;
   const firstOwned = (selector: string) => Array.from(readView.querySelectorAll<HTMLElement>(selector)).find((el) =>
-    el.closest(READ_VIEW) === readView && !isInsideNonTargetRegion(el) && !isInsideEmbeddedTweet(el, readView) &&
-    !el.closest(INJECTED));
+    el.closest(ARTICLE_READ_VIEW_SELECTOR) === readView && !isInsideNonTargetRegion(el) && !isInsideEmbeddedTweet(el, readView) &&
+    !el.closest(ARTICLE_UI_SELECTOR));
   const richView = firstOwned(RICH_VIEW);
   if (!richView) return null;
   const articleId = resolveArticleId(readView, richView, routeKey, doc);
@@ -580,7 +580,7 @@ export function createArticleController(deps: ArticleControllerDeps) {
     lastSyncedRouteKey = routeKey;
     skippedReadView = null;
     let next: ArticleDocument | null = null;
-    for (const readView of doc.querySelectorAll<HTMLElement>(READ_VIEW)) {
+    for (const readView of doc.querySelectorAll<HTMLElement>(ARTICLE_READ_VIEW_SELECTOR)) {
       next = extractArticleDocument(readView, routeKey, doc);
       if (next) break;
       skippedReadView ??= readView;
